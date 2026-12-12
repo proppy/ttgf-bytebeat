@@ -35,10 +35,10 @@ if str(REPO_ROOT) not in sys.path:
 
 import adc  # noqa: E402
 from bytebeat import formulas  # noqa: E402
+from bytebeat.formulas import PARAM_SWEEP_INIT  # noqa: E402
 import dac  # noqa: E402
 from stuff import analog, chip, cosim, gf180  # noqa: E402
 from stuff.wav import (  # noqa: E402
-    PARAM_SWEEP_INIT,
     quantize_voltages_8bit,
     read_wav_8bit,
     write_wav,

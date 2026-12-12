@@ -16,7 +16,15 @@ import os
 
 import cocotb
 
-from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
+from bytebeat.formulas import (
+    DEFAULT_PARAM_SWEEP_DWELL,
+    PARAM_SWEEP_STEPS,
+    TRACK_NAMES_24,
+    eval_tracks_24,
+    param_sweep_cv_events,
+    param_sweep_schedule,
+    render_param_sweep_golden,
+)
 from stuff.analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge
 from stuff.harness import (
     TopDutAdapter,
@@ -36,13 +44,8 @@ from stuff.runner import (
     sim_suffix,
 )
 from stuff.wav import (
-    DEFAULT_PARAM_SWEEP_DWELL,
-    PARAM_SWEEP_STEPS,
     SAMPLE_RATE,
-    param_sweep_cv_events,
-    param_sweep_schedule,
     quantize_voltages_8bit,
-    render_param_sweep_golden,
     write_wav,
     write_wav_16bit,
 )

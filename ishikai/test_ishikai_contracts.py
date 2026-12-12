@@ -1252,3 +1252,48 @@ def test_ishikai_and_release_workflow_render_wiring() -> None:
     assert liner_meta[0] == ("the 42 melody", "people on irc (2011)")
     assert liner_meta[13] == ("Neurofunk", "SthephanShi (2022)")
     assert liner_meta[23] == ("DMM Staircase (`t[8+:u8]`)", "bring-up")
+
+
+def test_all_tier_wav_artifact_upload_wiring() -> None:
+    """Verify every WAV-producing CI tier uploads a dedicated WAV artifact from its real output dir."""
+    expected = (
+        ("bytebeat.yaml", "bytebeat", "xls-jit-wav-outputs", "gen/output/dslx"),
+        ("ishikai.yaml", "gl_test", "ishikai-gl-wav-outputs", "gen/output/ishikai"),
+        ("ishikai.yaml", "ams_test", "ishikai-wav-outputs", "gen/output/ishikai"),
+        ("ishikai.yaml", "cosim_test", "ishikai-cosim-wav-outputs", "gen/output/ishikai_cosim"),
+        ("gds.yaml", "gl_test", "tt-wav-outputs", "gen/output/tt/**/*.wav"),
+    )
+    workflows: dict[str, dict] = {}
+    for wf_name, job_name, artifact_name, expected_path in expected:
+        wf = workflows.setdefault(
+            wf_name,
+            yaml.safe_load((REPO_ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8")),
+        )
+        steps = wf["jobs"][job_name]["steps"]
+        upload_steps = [
+            step
+            for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+            and step.get("with", {}).get("name") == artifact_name
+        ]
+        assert len(upload_steps) == 1, (
+            f"{wf_name} job {job_name!r} must define exactly one upload-artifact step "
+            f"named {artifact_name!r}"
+        )
+        step = upload_steps[0]
+        assert step.get("if") in ("success() || failure()", "always()"), (
+            f"{wf_name}:{job_name}:{artifact_name} must run on success or failure"
+        )
+        assert step["with"]["path"].strip() == expected_path
+
+    # Confirm upload roots align with the Python test output directories so artifacts are populated.
+    from bytebeat import test_wav_xls_jit
+    from ishikai import test_ishikai_ngspice
+    from stuff import runner
+
+    assert (test_wav_xls_jit.OUTPUT_DIR / "dslx").relative_to(REPO_ROOT) == Path("gen/output/dslx")
+    assert (runner.OUTPUT_DIR / "ishikai").relative_to(REPO_ROOT) == Path("gen/output/ishikai")
+    assert (runner.OUTPUT_DIR / "tt").relative_to(REPO_ROOT) == Path("gen/output/tt")
+    assert test_ishikai_ngspice.COSIM_WAV_DIR.parent.relative_to(REPO_ROOT) == Path(
+        "gen/output/ishikai_cosim"
+    )

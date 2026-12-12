@@ -55,6 +55,13 @@ jobs:
             --junitxml=gen/results_bytebeat.xml \
             -v
 
+      - name: Upload XLS IR-JIT WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xls-jit-wav-outputs
+          path: gen/output/dslx
+
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
