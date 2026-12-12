@@ -194,7 +194,8 @@ def test_adc_lef_antenna_properties() -> None:
     cmp_pin = pins["cmp"]
     assert cmp_pin.direction == "OUTPUT"
     assert cmp_pin.use == "SIGNAL"
-    assert len(cmp_pin.diff_areas) == 1 and float(cmp_pin.diff_areas[0]) > 0.5
+    assert cmp_pin.diff_areas == ("1.182800",)
+    assert cmp_pin.rects == ("RECT 2.520 21.160 3.080 21.960 ;",)
     assert cmp_pin.layer == "Metal2"
 
     for pg_name, pg_use, n_stripes in (("VDD", "POWER", 3), ("VSS", "GROUND", 4)):
@@ -286,7 +287,7 @@ def test_lef_pin_order_and_liberty_timing_arcs() -> None:
     lef4 = analog.export_lef(cell4)
     assert list(_parse_lef_pins(lef4).keys()) == pins4
     lib4 = analog.export_lib(cell4)
-    assert "max_capacitance : 0.226;" in lib4
+    assert "max_capacitance : 0.469;" in lib4
     assert "max_transition : 2.6;" in lib4
     for b in range(4):
         assert f'related_pin : "step[{b}]";' in lib4

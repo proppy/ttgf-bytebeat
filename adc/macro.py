@@ -6,7 +6,7 @@ horizontal Metal3 power rails (`VDD`/`VSS`), deterministic Metal2 internal routi
 `ppolyf_u_1k_6p0` summing R-2R ladder into a single flat GDS/LEF/LIB/SPICE block with ports
 `(VDD, VSS, step[B-1:0], adc_in, cmp)`:
 - 4-bit (`sc_adc_ramp_1ch_4b`): `tieh` + 5x `clkinv_12` drivers + 4-bit summing R-2R ladder +
-  `tiel` -> `aoi21_1` -> `inv_1` comparator.
+  `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` 3-stage comparator.
 - 8-bit (`sc_adc_ramp_1ch_8b`): `tiel` + 8x `clkinv_4` + 9x `clkbuf_20` drivers + 8-bit summing
   R-2R ladder + `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` 3-stage comparator.
 """
@@ -74,6 +74,7 @@ ADC_4B_TARGET_CELLS: tuple[str, ...] = (
     gf180.TIEL_CELL,
     gf180.AOI21_1_CELL,
     gf180.INV_1_CELL,
+    BUF_2_CELL,
 )
 ADC_8B_TARGET_CELLS: tuple[str, ...] = (
     gf180.TIEL_CELL,
@@ -90,7 +91,6 @@ _CAP_CLKINV_12_IN = 0.048
 _CAP_CLKINV_4_IN = 0.016
 _CAP_ADC_IN_4B = 0.003
 _CAP_ADC_IN_8B = 0.005
-_MAX_CAP_INV_1_OUT = 0.226
 _MAX_CAP_BUF_2_OUT = 0.469
 _MAX_TRAN_CMP_NS = 2.6
 _CMP_ARC_4B = (15.0, 1.5)  # (cell_rise/fall ns, rise/fall_transition ns)
@@ -413,11 +413,8 @@ def _build_adc_schematic_spice(
 
     lines.append(f"X_TIEL_C cmp_lo VDD VDD VSS VSS {tech.TIEL_CELL}")
     lines.append(f"X_CMP vsum vsum cmp_lo cmp_raw VDD VDD VSS VSS {tech.AOI21_1_CELL}")
-    if bits == BITS_8:
-        lines.append(f"X_INV_CMP cmp_raw cmp_mid VDD VDD VSS VSS {tech.INV_1_CELL}")
-        lines.append(f"X_POST cmp_mid cmp VDD VDD VSS VSS {BUF_2_CELL}")
-    else:
-        lines.append(f"X_POST cmp_raw cmp VDD VDD VSS VSS {tech.INV_1_CELL}")
+    lines.append(f"X_INV_CMP cmp_raw cmp_mid VDD VDD VSS VSS {tech.INV_1_CELL}")
+    lines.append(f"X_POST cmp_mid cmp VDD VDD VSS VSS {BUF_2_CELL}")
     lines.extend([f".ENDS {cell_name}", ""])
     return "\n".join(lines)
 
@@ -577,11 +574,12 @@ def build_adc(
                     (None, tech.ENDCAP_CELL),
                 ]
             else:
-                # Row 5 (FS): u_post (inv_1) + u_cmp (aoi21_1) + u_tiel (tiel).
+                # Row 5 (FS): 3-stage comparator u_post (buf_2) <- u_inv_cmp (inv_1) <- u_cmp (aoi21_1) + u_tiel_cmp (tiel).
                 prefix_specs = [
                     (None, tech.ENDCAP_CELL),
                     (None, tech.FILL_4_CELL),
-                    ("u_post", tech.INV_1_CELL),
+                    ("u_post", BUF_2_CELL),
+                    ("u_inv_cmp", tech.INV_1_CELL),
                     ("u_cmp", tech.AOI21_1_CELL),
                     ("u_tiel_cmp", tech.TIEL_CELL),
                 ]
@@ -780,27 +778,28 @@ def build_adc(
     _m2_vbar(cell, tiel_x, tiel_y, b_y, tech=tech)
     _m2_hbar(cell, b_x, tiel_x, b_y, tech=tech)
 
+    inv_i_rect = _pin_rect_global(placed, "u_inv_cmp", "I", tech=tech)
+    inv_zn_rect = _pin_rect_global(placed, "u_inv_cmp", "ZN", tech=tech)
+    post_i_x, post_i_y = _rect_center(_pin_rect_global(placed, "u_post", "I", tech=tech))
+    post_z_rect = _pin_rect_global(placed, "u_post", "Z", tech=tech)
+    post_z_x, post_z_y = _rect_center(post_z_rect)
+
+    # Net cmp_raw: u_cmp.ZN (upper end, 0.50 um clear above u_cmp.A2) -> u_inv_cmp.I
+    inv_i_x = _rect_center(inv_i_rect)[0]
+    raw_y = analog.snap_grid(cmp_row_y + 2.84)
+    inv_i_y = analog.snap_grid(cmp_row_y + 2.40)
+    _drop_via1(cell, zn_x, raw_y, tech=tech)
+    _drop_via1(cell, inv_i_x, inv_i_y, tech=tech)
+    _m2_hbar(cell, inv_i_x, zn_x, raw_y, w=0.38, tech=tech)
+    _m2_vbar(cell, inv_i_x, inv_i_y, raw_y, w=0.38, tech=tech)
+
+    inv_zn_x = _rect_center(inv_zn_rect)[0]
+    mid_y = analog.snap_grid(cmp_row_y + 0.78)
+    _drop_via1(cell, inv_zn_x, mid_y, tech=tech)
+    _drop_via1(cell, post_i_x, post_i_y, tech=tech)
+
     if bits == BITS_8:
-        inv_i_rect = _pin_rect_global(placed, "u_inv_cmp", "I", tech=tech)
-        inv_zn_rect = _pin_rect_global(placed, "u_inv_cmp", "ZN", tech=tech)
-        post_i_x, post_i_y = _rect_center(_pin_rect_global(placed, "u_post", "I", tech=tech))
-        post_z_rect = _pin_rect_global(placed, "u_post", "Z", tech=tech)
-        post_z_x = _rect_center(post_z_rect)[0]
-
-        # Net cmp_raw: u_cmp.ZN (upper end, 0.50 um clear above u_cmp.A2) -> u_inv_cmp.I
-        inv_i_x = _rect_center(inv_i_rect)[0]
-        raw_y = analog.snap_grid(cmp_row_y + 2.84)
-        inv_i_y = analog.snap_grid(cmp_row_y + 2.40)
-        _drop_via1(cell, zn_x, raw_y, tech=tech)
-        _drop_via1(cell, inv_i_x, inv_i_y, tech=tech)
-        _m2_hbar(cell, inv_i_x, zn_x, raw_y, w=0.38, tech=tech)
-        _m2_vbar(cell, inv_i_x, inv_i_y, raw_y, w=0.38, tech=tech)
-
         # Net cmp_mid: u_inv_cmp.ZN (lower end) -> lower Y track (clear below cmp pin) -> u_post.I
-        inv_zn_x = _rect_center(inv_zn_rect)[0]
-        mid_y = analog.snap_grid(cmp_row_y + 0.78)
-        _drop_via1(cell, inv_zn_x, mid_y, tech=tech)
-        _drop_via1(cell, post_i_x, post_i_y, tech=tech)
         _m2_hbar(cell, post_i_x, inv_zn_x, mid_y, tech=tech)
         _m2_vbar(cell, post_i_x, mid_y, post_i_y, tech=tech)
 
@@ -810,33 +809,29 @@ def build_adc(
         cmp_y = analog.snap_grid(cmp_row_y + 1.72)
         cmp_via_y = analog.snap_grid(cmp_row_y + 1.54)
         _drop_via1(cell, cmp_x, cmp_via_y, tech=tech)
-        cmp_diff_area = tech.STDCELL_INFO[BUF_2_CELL].antenna_diff["Z"]
-        cmp_max_cap = _MAX_CAP_BUF_2_OUT
         cmp_m1_label_xy = (cmp_x, cmp_via_y)
     else:
-        post_i_rect = _pin_rect_global(placed, "u_post", "I", tech=tech)
-        post_zn_rect = _pin_rect_global(placed, "u_post", "ZN", tech=tech)
+        # Net cmp_mid: u_inv_cmp.ZN (lower end) -> vertical channel between u_post.Z & u_inv_cmp.I ->
+        # upper Y track (0.445 um clear above u_post.Z) -> u_post.I.
+        mid_x = analog.snap_grid(0.5 * (post_z_x + inv_i_x))
+        mid_hi_y = analog.snap_grid(cmp_row_y + 2.29)
+        _m2_hbar(cell, mid_x, inv_zn_x, mid_y, w=0.38, tech=tech)
+        _m2_vbar(cell, mid_x, mid_y, mid_hi_y, w=0.38, tech=tech)
+        _m2_hbar(cell, post_i_x, mid_x, mid_hi_y, w=0.38, tech=tech)
+        _m2_vbar(cell, post_i_x, post_i_y, mid_hi_y, w=0.38, tech=tech)
 
-        # Net cmp_raw: u_cmp.ZN (upper end) -> upper Y track -> u_post.I
-        raw_y = analog.snap_grid(cmp_row_y + 2.79)
-        post_i_x = _rect_center(post_i_rect)[0]
-        post_i_y = analog.snap_grid(min(post_i_rect[3] - 0.25, raw_y))
-        _drop_via1(cell, zn_x, raw_y, tech=tech)
-        _drop_via1(cell, post_i_x, post_i_y, tech=tech)
-        _m2_hbar(cell, post_i_x, zn_x, raw_y, tech=tech)
-        _m2_vbar(cell, post_i_x, post_i_y, raw_y, tech=tech)
-
-        # External pin `cmp`: tap u_post.ZN at lower end and jog left onto 0.56 grid over fill_4
-        post_zn_x = _rect_center(post_zn_rect)[0]
-        post_zn_y = analog.snap_grid(cmp_row_y + 1.04)
+        # External pin `cmp`: preserve exact drop-in (2.800, 21.560) pad over fill_4 by tapping
+        # u_post.Z and routing horizontally at y+1.24 (0.41 um clear below u_post.I).
         cmp_x = analog.snap_grid(round((x_pad + 1.12 + 1.12) / tech.SITE_W) * tech.SITE_W)  # 2.80
         cmp_y = analog.snap_grid(cmp_row_y + 1.40)
-        _drop_via1(cell, post_zn_x, post_zn_y, tech=tech)
-        _m2_hbar(cell, cmp_x, post_zn_x, post_zn_y, tech=tech)
-        _m2_vbar(cell, cmp_x, post_zn_y, cmp_y, tech=tech)
-        cmp_diff_area = tech.STDCELL_INFO[tech.INV_1_CELL].antenna_diff["ZN"]
-        cmp_max_cap = _MAX_CAP_INV_1_OUT
-        cmp_m1_label_xy = (post_zn_x, post_zn_y)
+        cmp_track_y = analog.snap_grid(cmp_row_y + 1.24)
+        _drop_via1(cell, post_z_x, post_z_y, tech=tech)
+        _m2_vbar(cell, post_z_x, cmp_track_y, post_z_y, w=0.38, tech=tech)
+        _m2_hbar(cell, cmp_x, post_z_x, cmp_track_y, w=0.38, tech=tech)
+        cmp_m1_label_xy = (post_z_x, post_z_y)
+
+    cmp_diff_area = tech.STDCELL_INFO[BUF_2_CELL].antenna_diff["Z"]
+    cmp_max_cap = _MAX_CAP_BUF_2_OUT
 
     cmp_delay_ns, cmp_tran_ns = _CMP_ARC_8B if bits == BITS_8 else _CMP_ARC_4B
     cmp_timing_arcs = [

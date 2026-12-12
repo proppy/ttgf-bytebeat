@@ -4,7 +4,7 @@
 
 // Self-contained 4-bit resistive-summing ramp ADC channel macro (`sc_adc_ramp_1ch_4b`):
 // integrates tieh + 5x clkinv_12 drivers, 4-bit summing ppolyf_u_1k_6p0 R-2R ladder,
-// and tiel + aoi21_1 + inv_1 comparator inside one hardened kfactory GDS/LEF/SPICE macro.
+// and tiel + aoi21_1 + inv_1 + buf_2 comparator inside one hardened kfactory GDS/LEF/SPICE macro.
 
 `default_nettype none
 `ifndef SIM
