@@ -1,17 +1,17 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// ISHI-KAI 5.0 V VDD_BB top-level specialization composed from target-agnostic child procs:
-//   - `adc_ramp::AdcRamp4b<true>`: 4x 4-bit ramp ADCs with 1-LSB digital hysteresis (`ua[3:0]`)
-//     + 8 kHz `sample_tick`
-//   - `IshikaiParamStage`: orthogonal 2-bit `AdcMode` selector multiplexing 4-bit ADC knobs
-//     against external 4x 8-bit ADC parameters (`params_8b_r`, `ua[15:12]`) + `grain_cmd_r` decode
-//   - `megabytebeat::MegaBytebeatSynth<24, true>`: 24-track bytebeat synthesizer + variable-grain
-//     transport (`t: u32`, `grain_off: u11`, `grain_sel: u3`)
-//   - `IshikaiOutput`: single 24x8-bit `pcm` frame register (muxing frame-synchronous mirrored
-//     loopback before the register for zero duplicate FFs and pure FF-to-FF `gclk_adc -> gclk`
-//     isolation) + 2-bit LP `Side` bank selector (`SIDE_A` 0..7, `SIDE_B` 8..15, `BONUS` 16..23,
-//     `DMM` Track 23 broadcast) driving 8 simultaneous 8-bit poly R-2R DACs (`ua[11:4]`)
+// ISHI-KAI 5.0 V VDD_BB top-level specialization composed from target-agnostic building blocks:
+//   - `MegaBytebeatIshikai`: 1-bit `en` fanout to `AdcRamp` and `IshikaiSynth`
+//   - `adc_ramp::AdcRamp<u32:4, true>`: 4x 4-bit ramp ADCs with 1-LSB digital hysteresis (`ua[3:0]`)
+//   - `IshikaiSynth`: orthogonal 2-bit `AdcMode` selector multiplexing 4-bit ADC knobs against
+//     external 4x 8-bit ADC parameters (`params_8b_r`, `ua[15:12]`) + `grain_cmd_r` decode +
+//     `megabytebeat::SynthTransport<true>` (`/4` 8 kHz strobe + 24-track bytebeat + variable-grain
+//     transport `t: u32`, `grain_off: u11`, `grain_sel: u3`) + single 24x8-bit `pcm` frame register
+//     (muxing frame-synchronous mirrored loopback before the register for zero duplicate FFs and
+//     pure FF-to-FF `gclk_adc -> gclk` isolation) + 2-bit LP `Side` bank selector (`SIDE_A` 0..7,
+//     `SIDE_B` 8..15, `BONUS` 16..23, `DMM` Track 23 broadcast) driving 8 simultaneous 8-bit poly
+//     R-2R DACs (`ua[11:4]`)
 //
 // Zero dead ports (`dac_ext_r`, `uo_s`, `uio_s` removed); internal channels use `chan<T, u32:0>`
 // cut-through wrappers (`stuff/xls_fifo_wrapper.v`) for single-cycle 1-stage pipelining.
@@ -110,44 +110,71 @@ pub fn select_side_dacs(pcm: u8[megabytebeat::N_TRACKS_24], side: Side) -> u8[N_
     }
 }
 
-// Control bundle forwarded from `IshikaiParamStage` to `IshikaiOutput`.
-struct IshikaiCtrl {
-    en: bool,
-    is_lb: bool,
-    lb_quad: u8[4],
-}
-
-// ISHI-KAI front-end (no user state; synthesizes 2 XLS diamond-channel `already_done_reg` FFs
-// synchronously reset to 0): resolves `AdcMode` to `SynthParams` (sharing one 24-track synth
-// datapath across 4-bit and 8-bit ADC banks), decodes `grain_cmd_r`, and forwards loopback
-// inputs to `IshikaiOutput`.
-proc IshikaiParamStage {
-    adc_tick_r: chan<adc_ramp::Adc4bTick> in,
+// ISHI-KAI synth + output proc: resolves `AdcMode` (sharing one 24-track datapath across 4-bit
+// and 8-bit ADC banks), steps `megabytebeat::SynthTransport<true>`, owns the single 24x8-bit `pcm`
+// frame register (muxing frame-synchronous mirrored loopback pre-latch for zero duplicate FFs and
+// pure FF-to-FF `gclk_adc -> gclk` isolation), selects 8 DACs via `Side`, and drives `r2r_dac_bank<8>`.
+proc IshikaiSynth {
+    adc_params_r: chan<u16> in,
+    en_r: chan<bool> in,
+    step_r: chan<bool> in,
+    step_mode_r: chan<bool> in,
+    t_rst_r: chan<bool> in,
+    side_r: chan<u2> in,
     adc_mode_r: chan<u2> in,
     params_8b_r: chan<u32> in,
     grain_cmd_r: chan<u2> in,
-    synth_tick_s: chan<megabytebeat::SynthTick> out,
-    ctrl_s: chan<IshikaiCtrl> out,
+    pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
+    dac_s: chan<u1[N_DAC]> out,
+    transport: megabytebeat::SynthTransport<true>,
+    pcm: u8[megabytebeat::N_TRACKS_24],
 }
 
-impl IshikaiParamStage {
+impl IshikaiSynth {
     fn new(
-        adc_tick_r: chan<adc_ramp::Adc4bTick> in,
+        adc_params_r: chan<u16> in,
+        en_r: chan<bool> in,
+        step_r: chan<bool> in,
+        step_mode_r: chan<bool> in,
+        t_rst_r: chan<bool> in,
+        side_r: chan<u2> in,
         adc_mode_r: chan<u2> in,
         params_8b_r: chan<u32> in,
         grain_cmd_r: chan<u2> in,
-        synth_tick_s: chan<megabytebeat::SynthTick> out,
-        ctrl_s: chan<IshikaiCtrl> out,
+        pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
+        dac_s: chan<u1[N_DAC]> out,
     ) -> Self {
-        Self { adc_tick_r, adc_mode_r, params_8b_r, grain_cmd_r, synth_tick_s, ctrl_s }
+        Self {
+            adc_params_r,
+            en_r,
+            step_r,
+            step_mode_r,
+            t_rst_r,
+            side_r,
+            adc_mode_r,
+            params_8b_r,
+            grain_cmd_r,
+            pcm_s,
+            dac_s,
+            transport: megabytebeat::SynthTransport<true>::new(),
+            pcm: u8[megabytebeat::N_TRACKS_24]:[0, ...],
+        }
     }
 
     fn next(self) {
-        let (tok_a, tick) = recv(join(), self.adc_tick_r);
+        let transport = read(self.transport);
+        let pcm = read(self.pcm);
+
+        let (tok_a, adc_params) = recv(join(), self.adc_params_r);
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_st, step_rising) = recv(join(), self.step_r);
+        let (tok_sm, step_mode) = recv(join(), self.step_mode_r);
+        let (tok_tr, t_rst) = recv(join(), self.t_rst_r);
+        let (tok_s, side_raw) = recv(join(), self.side_r);
         let (tok_m, adc_mode_raw) = recv(join(), self.adc_mode_r);
         let (tok_p, params_8b) = recv(join(), self.params_8b_r);
         let (tok_g, grain_cmd_raw) = recv(join(), self.grain_cmd_r);
-        let tok = join(tok_a, tok_m, tok_p, tok_g);
+        let tok = join(tok_a, tok_e, tok_st, tok_sm, tok_tr, tok_s, tok_m, tok_p, tok_g);
 
         let mode = adc_mode_raw as AdcMode;
         let use_8b = adc_mode_uses_8b(mode);
@@ -155,74 +182,35 @@ impl IshikaiParamStage {
         let sp = if use_8b {
             bytebeat::SynthParams::from_8b(params_8b)
         } else {
-            bytebeat::SynthParams::from_4b(tick.params)
+            bytebeat::SynthParams::from_4b(adc_params)
         };
-        let lb_quad = loopback_quad(tick.params, params_8b, use_8b);
+        let lb_quad = loopback_quad(adc_params, params_8b, use_8b);
 
-        send(
-            tok,
-            self.synth_tick_s,
-            megabytebeat::SynthTick {
-                sample_tick: tick.sample_tick,
-                params: sp,
-                grain_cmd: grain_cmd_raw as megabytebeat::GrainCmd,
-            },
-        );
-        send(tok, self.ctrl_s, IshikaiCtrl { en: tick.en, is_lb, lb_quad });
-    }
-}
+        let st = megabytebeat::SynthTick {
+            params: sp,
+            grain_cmd: grain_cmd_raw as megabytebeat::GrainCmd,
+        };
+        let (next_transport, frame) =
+            transport.step<megabytebeat::N_TRACKS_24>(st, step_rising, step_mode, t_rst);
 
-// ISHI-KAI back-end: owns the single 24x8-bit `pcm` frame register (muxing frame-synchronous
-// mirrored loopback before the register so `gclk_adc -> gclk` is pure FF-to-FF with zero duplicate
-// loopback FFs), selects 8 DACs via `Side`, and drives `dac::r2r_dac_bank<8>`.
-proc IshikaiOutput {
-    frame_r: chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>> in,
-    ctrl_r: chan<IshikaiCtrl> in,
-    side_r: chan<u2> in,
-    pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
-    dac_s: chan<u1[N_DAC]> out,
-    pcm: u8[megabytebeat::N_TRACKS_24],
-}
-
-impl IshikaiOutput {
-    fn new(
-        frame_r: chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>> in,
-        ctrl_r: chan<IshikaiCtrl> in,
-        side_r: chan<u2> in,
-        pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
-        dac_s: chan<u1[N_DAC]> out,
-    ) -> Self {
-        Self {
-            frame_r,
-            ctrl_r,
-            side_r,
-            pcm_s,
-            dac_s,
-            pcm: u8[megabytebeat::N_TRACKS_24]:[0, ...],
-        }
-    }
-
-    fn next(self) {
-        let pcm = read(self.pcm);
-
-        let (tok_f, frame) = recv(join(), self.frame_r);
-        let (tok_c, ctrl) = recv(join(), self.ctrl_r);
-        let (tok_s, side_raw) = recv(join(), self.side_r);
-        let tok = join(tok_f, tok_c, tok_s);
-
-        let next_frame = if ctrl.is_lb { mirror_loopback_24(ctrl.lb_quad) } else { frame.pcm };
+        let next_frame = if is_lb { mirror_loopback_24(lb_quad) } else { frame.pcm };
         let next_pcm = if frame.sample_tick { next_frame } else { pcm };
 
         let dac_codes = select_side_dacs(pcm, side_raw as Side);
-        let dacs = dac::r2r_dac_bank<N_DAC>(ctrl.en, dac_codes);
+        let dacs = dac::r2r_dac_bank<N_DAC>(en, dac_codes);
 
         send(tok, self.pcm_s, pcm);
         send(tok, self.dac_s, dacs);
+        write(self.transport, next_transport);
         write(self.pcm, next_pcm);
     }
 }
 
-pub proc MegaBytebeatIshikai {}
+pub proc MegaBytebeatIshikai {
+    en_r: chan<bool> in,
+    en_adc_s: chan<bool> out,
+    en_out_s: chan<bool> out,
+}
 
 impl MegaBytebeatIshikai {
     pub fn new(
@@ -238,24 +226,23 @@ impl MegaBytebeatIshikai {
         pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
         dac_s: chan<u1[N_DAC]> out,
     ) -> Self {
-        let (adc_tick_s, adc_tick_r) = chan<adc_ramp::Adc4bTick, u32:0>("adc_tick");
-        let (synth_tick_s, synth_tick_r) = chan<megabytebeat::SynthTick, u32:0>("synth_tick");
-        let (ctrl_s, ctrl_r) = chan<IshikaiCtrl, u32:0>("ishikai_ctrl");
-        let (frame_s, frame_r) =
-            chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>, u32:0>("synth_frame");
+        let (en_adc_s, en_adc_r) = chan<bool, u32:0>("en_adc");
+        let (en_out_s, en_out_r) = chan<bool, u32:0>("en_out");
+        let (adc_params_s, adc_params_r) = chan<u16, u32:0>("adc_params");
 
-        adc_ramp::AdcRamp4b<true>::new(en_r, adc_in_r, adc_tick_s).spawn();
-        IshikaiParamStage::new(
-            adc_tick_r, adc_mode_r, params_8b_r, grain_cmd_r, synth_tick_s, ctrl_s)
+        adc_ramp::AdcRamp<u32:4, true>::new(en_adc_r, adc_in_r, adc_params_s).spawn();
+        IshikaiSynth::new(
+            adc_params_r, en_out_r, step_r, step_mode_r, t_rst_r, side_r, adc_mode_r, params_8b_r,
+            grain_cmd_r, pcm_s, dac_s)
             .spawn();
-        megabytebeat::MegaBytebeatSynth<megabytebeat::N_TRACKS_24, true>::new(
-            synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s)
-            .spawn();
-        IshikaiOutput::new(frame_r, ctrl_r, side_r, pcm_s, dac_s).spawn();
-        Self {}
+        Self { en_r, en_adc_s, en_out_s }
     }
 
-    fn next(self) {}
+    fn next(self) {
+        let (tok, en) = recv(join(), self.en_r);
+        send(tok, self.en_adc_s, en);
+        send(tok, self.en_out_s, en);
+    }
 }
 
 #[test]

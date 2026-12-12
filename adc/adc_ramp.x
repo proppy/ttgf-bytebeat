@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Parametric 4-channel x `BITS`-bit In-Place Crossing-Latch Ramp ADC Controller.
-// Specializations:
-//   - 4-bit raw (`AdcState<u32:4, false>` / `AdcRamp4b<false>`, 45 FFs: 29 sweep + 16 params):
+// Specializations (`AdcRamp<BITS, HYSTERESIS>`):
+//   - 4-bit raw (`AdcState<u32:4, false>` / `AdcRamp<u32:4, false>`, 45 FFs: 29 sweep + 16 committed):
 //     used in `tt_megabytebeat.x` at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh),
 //     instantiates 4x `sc_adc_ramp_1ch_4b`.
-//   - 4-bit hysteresis (`AdcState<u32:4, true>` / `AdcRamp4b<true>`, 54 FFs: 29 sweep + 16 committed
+//   - 4-bit hysteresis (`AdcState<u32:4, true>` / `AdcRamp<u32:4, true>`, 54 FFs: 29 sweep + 16 committed
 //     + 9 hyst): used in `ishikai_megabytebeat.x` at 32.000 kHz.
-//   - 8-bit hysteresis (`AdcState<u32:8, true>` / `AdcRamp8b`, 90 FFs: 49 sweep + 32 committed + 9 hyst):
-//     clocked on `gclk_adc` (320.000 kHz = 8.000 MHz / 25 -> 256-step sweep = 1.250 kHz refresh) in
-//     ISHI-KAI, instantiates 4x `sc_adc_ramp_1ch_8b` with synchronous state reset on `!en`.
+//   - 8-bit hysteresis (`AdcState<u32:8, true>` / `AdcRamp<u32:8, true>` via `AdcRamp8b`, 90 FFs:
+//     49 sweep + 32 committed + 9 hyst): clocked on `gclk_adc` (320.000 kHz = 8.000 MHz / 25 ->
+//     256-step sweep = 1.250 kHz refresh) in ISHI-KAI, instantiates 4x `sc_adc_ramp_1ch_8b` with
+//     synchronous state reset on `!en`.
 //
 // Each channel's combinational comparator (`sc_adc_ramp_1ch_{4,8}b.cmp`) feeds a single capture FF
 // (`AdcState.cmp_q[i]`) and settles for a full tick before fanning out to `done[i]` and `vals[i]`,
@@ -141,9 +142,10 @@ impl AdcState {
                     (self.settled, self.pend_valid, self.pend_up, self.committed)
                 }
             } else {
-                (self.settled, self.pend_valid, self.pend_up, self.committed)
+                let comm = if is_last { next_vals } else { self.committed };
+                (self.settled, self.pend_valid, self.pend_up, comm)
             };
-            let out_vals = const if HYSTERESIS { next_committed } else { next_vals };
+            let out_vals = next_committed;
             // Little-endian channel packing: ch0 in LSBs, ch3 in MSBs.
             let params: uN[BITS * u32:4] =
                 out_vals[3] ++ out_vals[2] ++ out_vals[1] ++ out_vals[0];
@@ -228,89 +230,31 @@ impl AdcState {
 
 pub const DEFAULT_PARAMS_4B: u16 = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
 
-// Per-tick output of the 4-bit ramp ADC proc (`AdcRamp4b`):
-//   - `en`:          forwarded standby-enable flag for downstream DAC/output gating
-//   - `params`:      registered 4x 4-bit packed ADC codes `{d, c, b, a}` (updated on `adc_vld`)
-//   - `sample_tick`: 1/4-rate audio sample strobe (`(adc.count & 3) == 3`, 32.000 kHz / 4 = 8 kHz)
-pub struct Adc4bTick {
-    en: bool,
-    params: u16,
-    sample_tick: bool,
-}
-
-// 4x 4-bit ramp ADC child proc clocked at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh).
-// Emits registered `params` (`0x0a2a` initial) and `sample_tick` (`adc.count % 4 == 3`).
-// Because `adc_vld` only asserts at `adc.count == 0` while `sample_tick` asserts at `count % 4 == 3`,
-// registered `params` is already settled on every `sample_tick` and matches direct ADC readout 1:1.
-// When `HYSTERESIS == true`, `adc.committed` replaces the external `params` register (+9 FFs net).
-// When `HYSTERESIS == false`, all hysteresis state is dead-state eliminated (0 extra FFs).
-pub proc AdcRamp4b<HYSTERESIS: bool> {
+// Unified parametric 4-channel x `BITS`-bit ramp ADC proc:
+//   - `en_r`:     active-HIGH enable (clamps `step_eff = max_step` when `!en`; resets state when `BITS == 8`)
+//   - `adc_in_r`: 4-channel analog comparator input bus (`sc_adc_ramp_1ch_{4,8}b`)
+//   - `params_s`: registered packed committed codes `{ch3, ch2, ch1, ch0}` (`DEFAULT_PARAMS_4B` initial for
+//                 4-bit, `0` initial for 8-bit; pure FF-to-FF registered output)
+// When `HYSTERESIS == false`, all 9 hysteresis FFs (`settled`, `pend_valid`, `pend_up`) are
+// dead-state eliminated (45 FFs for 4-bit raw; 54 FFs for 4-bit hyst; 90 FFs for 8-bit hyst).
+pub proc AdcRamp<BITS: u32, HYSTERESIS: bool> {
     en_r: chan<bool> in,
-    adc_in_r: chan<u4[4]> in,
-    tick_s: chan<Adc4bTick> out,
-    adc: AdcState<u32:4, HYSTERESIS>,
-    params: u16,
+    adc_in_r: chan<uN[BITS][4]> in,
+    params_s: chan<uN[BITS * u32:4]> out,
+    adc: AdcState<BITS, HYSTERESIS>,
 }
 
-impl AdcRamp4b {
+impl AdcRamp {
     pub fn new(
         en_r: chan<bool> in,
-        adc_in_r: chan<u4[4]> in,
-        tick_s: chan<Adc4bTick> out,
+        adc_in_r: chan<uN[BITS][4]> in,
+        params_s: chan<uN[BITS * u32:4]> out,
     ) -> Self {
         Self {
             en_r,
             adc_in_r,
-            tick_s,
-            adc: AdcState<u32:4, HYSTERESIS>::new(),
-            params: DEFAULT_PARAMS_4B,
-        }
-    }
-
-    fn next(self) {
-        let adc = read(self.adc);
-        let params_reg = read(self.params);
-        let (tok_e, en) = recv(join(), self.en_r);
-        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
-        let tok = join(tok_e, tok_a);
-
-        let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
-        let params_out = const if HYSTERESIS { adc.packed_committed() } else { params_reg };
-        let next_params = const if HYSTERESIS {
-            DEFAULT_PARAMS_4B
-        } else {
-            if adc_vld { adc_params } else { params_reg }
-        };
-        let sample_tick = (adc.count & u4:3) == u4:3;
-
-        send(tok, self.tick_s, Adc4bTick { en, params: params_out, sample_tick });
-        write(self.adc, next_adc);
-        write(self.params, next_params);
-    }
-}
-
-// Standalone 4x 8-bit ramp ADC proc clocked on `gclk_adc` (320.000 kHz).
-// Drives registered `params_8b_s` (`{p3, p2, p1, p0}`) for pure FF-to-FF `gclk_adc -> gclk`
-// synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks;
-// 1-LSB digital hysteresis suppresses boundary dithering while preserving full 8-bit resolution).
-pub proc AdcRamp8b {
-    en_r: chan<bool> in,
-    adc_in_r: chan<u8[4]> in,
-    params_8b_s: chan<u32> out,
-    adc: AdcState8b,
-}
-
-impl AdcRamp8b {
-    pub fn new(
-        en_r: chan<bool> in,
-        adc_in_r: chan<u8[4]> in,
-        params_8b_s: chan<u32> out,
-    ) -> Self {
-        Self {
-            en_r,
-            adc_in_r,
-            params_8b_s,
-            adc: AdcState8b::new(),
+            params_s,
+            adc: AdcState<BITS, HYSTERESIS>::new(),
         }
     }
 
@@ -322,9 +266,28 @@ impl AdcRamp8b {
 
         let (next_adc, _, _, _) = adc.step(en, adc_in);
 
-        send(tok, self.params_8b_s, adc.packed_committed());
+        send(tok, self.params_s, adc.packed_committed());
         write(self.adc, next_adc);
     }
+}
+
+// Concrete standalone XLS top wrapper (`--top=AdcRamp8b`) clocked on `gclk_adc` (320.000 kHz).
+// Drives registered `params_8b_s` (`{p3, p2, p1, p0}`) for pure FF-to-FF `gclk_adc -> gclk`
+// synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks;
+// 1-LSB digital hysteresis suppresses boundary dithering while preserving full 8-bit resolution).
+pub proc AdcRamp8b {}
+
+impl AdcRamp8b {
+    pub fn new(
+        en_r: chan<bool> in,
+        adc_in_r: chan<u8[4]> in,
+        params_8b_s: chan<u32> out,
+    ) -> Self {
+        AdcRamp<u32:8, true>::new(en_r, adc_in_r, params_8b_s).spawn();
+        Self {}
+    }
+
+    fn next(self) {}
 }
 
 #[test]
@@ -567,53 +530,48 @@ proc AdcRamp4bProcTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     adc_in_s: chan<u4[4]> out,
-    tick_r: chan<Adc4bTick> in,
+    params_r: chan<u16> in,
 }
 
 impl AdcRamp4bProcTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
-        let (tick_s, tick_r) = chan<Adc4bTick>("tick");
-        AdcRamp4b<false>::new(en_r, adc_in_r, tick_s).spawn();
-        Self { terminator, en_s, adc_in_s, tick_r }
+        let (params_s, params_r) = chan<u16>("params");
+        AdcRamp<u32:4, false>::new(en_r, adc_in_r, params_s).spawn();
+        Self { terminator, en_s, adc_in_s, params_r }
     }
 
     fn next(self) {
-        // Ticks 0..15: sweep [5, 1, 3, 2], registered params holds DEFAULT_PARAMS_4B, sample_tick every 4 ticks.
-        let tok = for (i, tok): (u32, token) in u32:0..u32:16 {
+        // Ticks 0..15: sweep [5, 1, 3, 2], registered params holds DEFAULT_PARAMS_4B.
+        let tok = for (_, tok): (u32, token) in u32:0..u32:16 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
-            let (tok, got) = recv(tok, self.tick_r);
-            assert_eq(got.en, true);
-            assert_eq(got.params, DEFAULT_PARAMS_4B);
-            assert_eq(got.sample_tick, (i % u32:4) == u32:3);
+            let (tok, got) = recv(tok, self.params_r);
+            assert_eq(got, DEFAULT_PARAMS_4B);
             tok
         }(join());
 
         // Tick 16: commits Sweep 1 (0x2315) at posedge while pre-posedge output is still DEFAULT_PARAMS_4B.
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
-        let (tok, got16) = recv(tok, self.tick_r);
-        assert_eq(got16.params, DEFAULT_PARAMS_4B);
-        assert_eq(got16.sample_tick, false);
+        let (tok, got16) = recv(tok, self.params_r);
+        assert_eq(got16, DEFAULT_PARAMS_4B);
 
-        // Tick 17..19: observe settled 0x2315 (including sample_tick at tick 19).
-        let tok = for (i, tok): (u32, token) in u32:1..u32:4 {
+        // Ticks 17..19: observe settled 0x2315.
+        let tok = for (_, tok): (u32, token) in u32:1..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
-            let (tok, got) = recv(tok, self.tick_r);
-            assert_eq(got.params, u16:0x2315);
-            assert_eq(got.sample_tick, i == u32:3);
+            let (tok, got) = recv(tok, self.params_r);
+            assert_eq(got, u16:0x2315);
             tok
         }(tok);
 
-        // Standby en=false forwards en=false cleanly without corrupting registered params.
+        // Standby en=false preserves registered params cleanly.
         let tok = send(tok, self.en_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
-        let (tok, got_off) = recv(tok, self.tick_r);
-        assert_eq(got_off.en, false);
-        assert_eq(got_off.params, u16:0x2315);
+        let (tok, got_off) = recv(tok, self.params_r);
+        assert_eq(got_off, u16:0x2315);
 
         send(tok, self.terminator, true);
     }
@@ -624,16 +582,16 @@ proc AdcRamp4bHystProcTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     adc_in_s: chan<u4[4]> out,
-    tick_r: chan<Adc4bTick> in,
+    params_r: chan<u16> in,
 }
 
 impl AdcRamp4bHystProcTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
-        let (tick_s, tick_r) = chan<Adc4bTick>("tick");
-        AdcRamp4b<true>::new(en_r, adc_in_r, tick_s).spawn();
-        Self { terminator, en_s, adc_in_s, tick_r }
+        let (params_s, params_r) = chan<u16>("params");
+        AdcRamp<u32:4, true>::new(en_r, adc_in_r, params_s).spawn();
+        Self { terminator, en_s, adc_in_s, params_r }
     }
 
     fn next(self) {
@@ -655,14 +613,13 @@ impl AdcRamp4bHystProcTest {
             let cv = if sw < u32:5 { sweeps[sw] } else { sweeps[4] };
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.adc_in_s, cv);
-            let (tok, got) = recv(tok, self.tick_r);
-            assert_eq(got.sample_tick, (tick % u32:4) == u32:3);
+            let (tok, got) = recv(tok, self.params_r);
             if tick <= u32:16 {
-                assert_eq(got.params, DEFAULT_PARAMS_4B);
+                assert_eq(got, DEFAULT_PARAMS_4B);
             } else if tick == u32:17 || tick == u32:33 || tick == u32:49 || tick == u32:65 ||
                       tick == u32:81 {
                 let idx = (tick - u32:17) >> u32:4;
-                assert_eq(got.params, exp[idx]);
+                assert_eq(got, exp[idx]);
             } else {
                 ()
             };
