@@ -161,7 +161,11 @@ pub fn advance_grain(
 
 // Target-agnostic bytebeat synthesizer state (phase counter `t`, optional variable-grain state
 // dead-state eliminated to 0 FFs when `!GRAIN_CTRL`, and registered `pcm` frame).
-pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub struct MegaBytebeatState<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     t: u32,
     grain_off: u11,
     grain_sel: u3,
@@ -170,7 +174,7 @@ pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool> {
 
 impl MegaBytebeatState {
     pub fn new() -> Self {
-        MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+        MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS> {
             t: u32:0,
             grain_off: u11:0,
             grain_sel: GRAIN_SEL_DEFAULT,
@@ -186,8 +190,13 @@ impl MegaBytebeatState {
         t_rst: bool,
     ) -> (Self, u8[N_TRACKS]) {
         let t_eff = const if GRAIN_CTRL { self.t + (self.grain_off as u32) } else { self.t };
+        let sp = const if DEFAULT_PRESETS {
+            st.params
+        } else {
+            bytebeat::SynthParams { use_defaults: false, ..st.params }
+        };
         let next_pcm = if st.sample_tick {
-            bytebeat::samples_with<N_TRACKS>(t_eff, st.params)
+            bytebeat::samples_with<N_TRACKS>(t_eff, sp)
         } else {
             self.pcm
         };
@@ -203,7 +212,7 @@ impl MegaBytebeatState {
             )
         };
         (
-            MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+            MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS> {
                 t: next_t,
                 grain_off: next_grain_off,
                 grain_sel: next_grain_sel,
@@ -218,7 +227,11 @@ impl MegaBytebeatState {
 // optional variable-grain state + `N_TRACKS` pure formulas). Emits `SynthFrame<N_TRACKS>` before
 // frame latching so targets can mux pre-latch paths (e.g. ISHI-KAI frame-synchronous loopback)
 // into one shared `pcm` bank.
-pub proc MegaBytebeatSynth<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub proc MegaBytebeatSynth<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     synth_tick_r: chan<SynthTick> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
@@ -261,7 +274,12 @@ impl MegaBytebeatSynth {
         let tok = join(tok_st, tok_s, tok_m, tok_r);
 
         let t_eff = const if GRAIN_CTRL { t + (grain_off as u32) } else { t };
-        let pcm = bytebeat::samples_with<N_TRACKS>(t_eff, st.params);
+        let sp = const if DEFAULT_PRESETS {
+            st.params
+        } else {
+            bytebeat::SynthParams { use_defaults: false, ..st.params }
+        };
+        let pcm = bytebeat::samples_with<N_TRACKS>(t_eff, sp);
         let (next_t, next_grain_off, next_grain_sel) = const if GRAIN_CTRL {
             advance_grain(
                 t, grain_off, grain_sel, st.sample_tick, step_rising, step_mode, t_rst,
@@ -278,7 +296,11 @@ impl MegaBytebeatSynth {
 }
 
 // Target-agnostic multi-track bytebeat core proc (transport + formula engine + PCM register).
-pub proc MegaBytebeatCore<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub proc MegaBytebeatCore<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     synth_tick_r: chan<SynthTick> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
@@ -298,7 +320,7 @@ impl MegaBytebeatCore {
         t_rst_r: chan<bool> in,
         pcm_s: chan<u8[N_TRACKS]> out,
     ) -> Self {
-        let init = MegaBytebeatState<N_TRACKS, GRAIN_CTRL>::new();
+        let init = MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS>::new();
         Self {
             synth_tick_r,
             step_r,
@@ -313,7 +335,7 @@ impl MegaBytebeatCore {
     }
 
     fn next(self) {
-        let state = MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+        let state = MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS> {
             t: read(self.t),
             grain_off: read(self.grain_off),
             grain_sel: read(self.grain_sel),
