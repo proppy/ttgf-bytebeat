@@ -1173,7 +1173,7 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
     assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
     assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]
     # M-07 (F-04): realistic post-PnR default_decap_pf & ERROR_ON_MAGIC_DRC enabled
-    assert ish["default_decap_pf"] == 100.0
+    assert ish["default_decap_pf"] == 90.0
     assert tt["default_decap_pf"] == 23.0
     ish_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert ish_cfg["ERROR_ON_MAGIC_DRC"] is True

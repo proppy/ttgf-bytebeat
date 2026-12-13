@@ -27,8 +27,8 @@ _PDN_PROFILE: dict[str, float] = {
     "vdd_v": 5.0,
     "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
     "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
-    "default_decap_pf": 100.0,  # ~19,300 fillcap_4-equiv units at ~60% util in 896.00x760.48 um macro
-    "min_decap_pf": 80.0,
+    "default_decap_pf": 90.0,  # ~17,400-18,150 fillcap_4-equiv units (94.0 pF measured on 896.00x760.48 um)
+    "min_decap_pf": 75.0,
     "n_clkbuf20_gclk": 8.0,  # 1x 8-bit DAC updating on gclk (32 kHz)
     "n_clkinv12_gclk": 0.0,  # 0x 4-bit ADCs (all 5 ADCs are 8-bit)
     "n_clkbuf20_adc8": 40.0,  # 5x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)

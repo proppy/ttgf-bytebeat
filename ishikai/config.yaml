@@ -2,9 +2,6 @@ meta:
   version: 3
   flow: Classic
   substituting_steps:
-    # Re-spread buffers added during post-GPL repair before CTS/GRT to prevent local
-    # congestion hotspots (matching ttgf/config.json).
-    +OpenROAD.RepairDesignPostGPL: OpenROAD.GlobalPlacement
     # Run a 2nd post-GRT slew/cap repair pass after post-GRT hold repair so residual and
     # hold-buffer-induced slew violations are cleared to 0 before DetailedRouting.
     +OpenROAD.ResizerTimingPostGRT: OpenROAD.RepairDesignPostGRT
@@ -143,6 +140,9 @@ EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__aoi211_1
   - gf180mcu_fd_sc_mcu7t5v0__aoi211_2
   - gf180mcu_fd_sc_mcu7t5v0__aoi211_4
+  - gf180mcu_fd_sc_mcu7t5v0__oai211_1
+  - gf180mcu_fd_sc_mcu7t5v0__oai211_2
+  - gf180mcu_fd_sc_mcu7t5v0__oai211_4
   - gf180mcu_fd_sc_mcu7t5v0__clkbuf_3
 
 # Placement / routing tuning
@@ -153,8 +153,8 @@ EXTRA_EXCLUDED_CELLS:
 # (Liberty max_cap = 1.974 pF) to fail at 0.21-0.26 pF; 0.5 pF matches CTS_MAX_CAP while
 # OpenSTA still enforces every weaker cell's Liberty max_capacitance and 3.0 ns max_transition.
 # 8 MHz / 32 kHz audio macro has >100x gclk timing margin; AREA 2 + 0 cell padding +
-# excluding weak 3/4-stack compound cells + 0% pre-GRT / 20% post-GRT slew margin
-# (matching ttgf/config.json) avoids buffer blowup and closes 0 slew vios across all 9 corners.
+# excluding weak 3/4-stack compound cells + 20% pre-GRT / 25% post-GRT slew margin
+# keeps post-GRT buffer displacement minimal and closes 0 slew vios across all 9 corners.
 SYNTH_STRATEGY: "AREA 2"
 GPL_CELL_PADDING: 0
 DPL_CELL_PADDING: 0
@@ -168,12 +168,12 @@ CLOCK_WIRE_RC_LAYERS:
   - Metal4
 MAX_CAPACITANCE_CONSTRAINT: 0.5
 DEFAULT_CORNER: nom_ss_125C_4v50
-DESIGN_REPAIR_MAX_SLEW_PCT: 0
-DESIGN_REPAIR_MAX_CAP_PCT: 0
+DESIGN_REPAIR_MAX_SLEW_PCT: 20
+DESIGN_REPAIR_MAX_CAP_PCT: 10
 RUN_POST_GRT_DESIGN_REPAIR: True
 RUN_POST_GRT_RESIZER_TIMING: True
-GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 20
-GRT_DESIGN_REPAIR_MAX_CAP_PCT: 5
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 25
+GRT_DESIGN_REPAIR_MAX_CAP_PCT: 10
 CTS_DISTANCE_BETWEEN_BUFFERS: 80
 CTS_SINK_CLUSTERING_SIZE: 8
 CTS_SINK_CLUSTERING_MAX_DIAMETER: 100

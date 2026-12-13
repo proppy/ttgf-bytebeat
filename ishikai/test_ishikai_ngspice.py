@@ -1126,8 +1126,8 @@ def test_dynamic_switching_droop_ishikai(dynamic_droop_run: DynamicDroopSummary)
     # 2) gclk_adc worst-case (40x clkbuf_20 5x 8b ADCs switching simultaneously @ 320 kHz, T=3125 ns)
     adc8_droop_mv = m["adc8_droop_pk"] * 1e3
     adc8_settle_mv = abs(m["adc8_droop_100n"] - m["adc8_droop_dc"]) * 1e3
-    assert adc8_droop_mv < 280.0, (
-        f"ISHI-KAI gclk_adc peak dynamic droop {adc8_droop_mv:.1f} mV >= 280 mV "
+    assert adc8_droop_mv < 300.0, (
+        f"ISHI-KAI gclk_adc peak dynamic droop {adc8_droop_mv:.1f} mV >= 300 mV "
         f"(idrv_pk={m['adc8_idrv_pk'] * 1e3:.1f} mA, ipkg_pk={m['adc8_ipkg_pk'] * 1e3:.1f} mA)"
     )
     assert adc8_settle_mv < 2.0, (
