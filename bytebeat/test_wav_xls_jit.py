@@ -28,16 +28,16 @@ OUTPUT_DIR = REPO_ROOT / "gen" / "output"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
-from stuff import find_xls_stdlib as _find_xls_stdlib, xls_version_key  # noqa: E402
-from stuff.wav import (  # noqa: E402
+from bytebeat.formulas import (  # noqa: E402
     DEFAULT_PARAM_SWEEP_DWELL,
     PARAM_SWEEP_INIT,
-    SAMPLE_RATE,
+    TRACK_NAMES_24,
+    eval_tracks_24,
     param_sweep_schedule,
     render_param_sweep_golden,
-    write_wav,
 )
+from stuff import find_xls_stdlib as _find_xls_stdlib, xls_version_key  # noqa: E402
+from stuff.wav import SAMPLE_RATE, write_wav  # noqa: E402
 
 INIT_PARAMS = PARAM_SWEEP_INIT
 DEFAULT_JIT_WAV_SAMPLES = SAMPLE_RATE  # 1.000 s @ 8 kHz
