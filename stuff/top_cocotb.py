@@ -12,7 +12,7 @@ from __future__ import annotations
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
-from bytebeat.formulas import eval_tracks_24
+from bytebeat.formulas import eval_tracks_24, eval_tracks_24_defaults
 from stuff.harness import TopDutAdapter, TransportHarness, current_variant
 from stuff.runner import (
     INIT_PARAMS,
@@ -57,11 +57,11 @@ def _assert_clamped_zero(dut, adapter: TopDutAdapter, variant: VariantConfig, la
 
 
 def _expected_default_dacs(variant: VariantConfig, t_idx: int) -> list[int]:
-    """Expected DAC codes at `(t_idx, INIT_PARAMS)` for `dac0_sel=2, dac1_sel=1` (TT) or `side=0` (ISHI-KAI)."""
-    exp_24 = eval_tracks_24(t_idx, *INIT_PARAMS)
+    """Expected power-on DAC codes: `(t_idx, INIT_PARAMS)` on TT, canonical `adc_mode=00` on ISHI-KAI."""
     if variant.name == "tt":
+        exp_24 = eval_tracks_24(t_idx, *INIT_PARAMS)
         return [exp_24[2], exp_24[1]]
-    return side_dacs(exp_24, 0)
+    return side_dacs(eval_tracks_24_defaults(t_idx), 0)
 
 
 def _assert_active_dacs(
@@ -190,7 +190,7 @@ async def cocotb_end_to_end_mixed_signal(dut):
 
     dac0_sel, dac1_sel = 2, 1  # untitleddroid on DAC0, fractaltrees on DAC1 (TT)
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel, side=0)
+    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel, side=0, adc_mode=0b01)
 
     def _expected_dacs(samples_24: list[int], cur_sels: tuple[int, int]) -> list[int]:
         if variant.name == "tt":

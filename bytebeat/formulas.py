@@ -327,6 +327,11 @@ def unpack_params(packed: int) -> tuple[int, int, int, int]:
     return (packed & 0xF, (packed >> 4) & 0xF, (packed >> 8) & 0xF, (packed >> 12) & 0xF)
 
 
+_DEFAULT_PARAMS_24_UNPACKED: tuple[tuple[int, int, int, int], ...] = tuple(
+    unpack_params(p) for p in DEFAULT_PARAMS_24
+)
+
+
 def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     return [
         *eval_tracks(t, a, b, c, d),
@@ -352,19 +357,52 @@ def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     ]
 
 
+def eval_tracks_24_defaults(t: int) -> list[int]:
+    """Evaluate all 24 tracks at their per-track canonical `DEFAULT_PARAMS_24` presets."""
+    p = _DEFAULT_PARAMS_24_UNPACKED
+    return [
+        the42melody(t, THE42_MASK_LUT[p[0][0]], p[0][2]),
+        fractaltrees(t, FRACTAL_M0_LUT[p[1][0]], FRACTAL_M1_LUT[p[1][2]]),
+        untitleddroid(t, *p[2]),
+        atunetoshare(t, p[3][0], p[3][1], ATUNE_MASK_LUT[p[3][2]]),
+        sierpinskiharmony(t, *p[4]),
+        viznut_orig(t, *p[5]),
+        lost_in_space(t, *p[6]),
+        viznut_melody(t, *p[7]),
+        rrrola_ca98(t, *p[8]),
+        street_surfer(t, *p[9]),
+        viznut_xpansive_varjo(t, *p[10]),
+        stimmer_melody(t, *p[11]),
+        crowd(t, *p[12]),
+        neurofunk(t, *p[13]),
+        aliens_encounter_drums(t, *p[14]),
+        child_swings(t, *p[15]),
+        stephth_drums(t, *p[16]),
+        tejeez_123(t, *p[17]),
+        eight_bit_echo(t, *p[18]),
+        hard_level(t, *p[19]),
+        tejeez_1st(t, *p[20]),
+        visy_1st(t, *p[21]),
+        dmm_ramp(t, p[22][0]),
+        dmm_staircase(t),
+    ]
+
+
 def eval_tracks_24_adc8b(
     t: int,
     adc_mode: int,
     params_4b: tuple[int, int, int, int],
     params_8b: tuple[int, int, int, int],
 ) -> list[int]:
-    """Exact 24-track bytebeat/loopback reference matching `MegaBytebeat::samples_8b`."""
+    """Exact 24-track bytebeat/loopback reference matching `ishikai_megabytebeat::samples_8b`."""
     a, b, c, d = (x & 0xF for x in params_4b)
     p0, p1, p2, p3 = (x & 0xFF for x in params_8b)
 
     if adc_mode == 0b00:
-        return eval_tracks_24(t, a, b, c, d)
+        return eval_tracks_24_defaults(t)
     if adc_mode == 0b01:
+        return eval_tracks_24(t, a, b, c, d)
+    if adc_mode == 0b10:
         a8, b8, c8, d8 = p0 >> 3, p1 >> 3, p2 >> 3, p3 >> 3
         sa, sb, sc, sd = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
         tracks = eval_tracks_24(t, a8, b8, c8, d8)
@@ -393,12 +431,8 @@ def eval_tracks_24_adc8b(
         tracks[20] = tejeez_1st(t, sa, sb, c8, sd)
         tracks[22] = dmm_ramp(t, sa)
         return tracks
-    if adc_mode == 0b10:
-        lb = [a << 4, b << 4, c << 4, d << 4]
-        return lb + lb + [0] * 16
     if adc_mode == 0b11:
-        lb = [p0, p1, p2, p3]
-        return lb + lb + [0] * 16
+        return [a << 4, b << 4, c << 4, d << 4, p0, p1, p2, p3] + [0] * 16
     raise ValueError(f"Invalid adc_mode: {adc_mode}")
 
 

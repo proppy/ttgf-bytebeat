@@ -19,6 +19,7 @@ from bytebeat.formulas import (
     PARAM_SWEEP_STEPS,
     TRACK_NAMES_24,
     eval_tracks_24,
+    eval_tracks_24_defaults,
     param_sweep_cv_events,
     param_sweep_schedule,
     render_param_sweep_golden,
@@ -48,7 +49,11 @@ async def cocotb_render_and_verify_wav(dut):
 
     golden = [bytearray() for _ in range(variant.n_tracks)]
     for t in range(num_samples):
-        vals = eval_tracks_24(t, *INIT_PARAMS)
+        vals = (
+            eval_tracks_24_defaults(t)
+            if variant.name == "ishikai"
+            else eval_tracks_24(t, *INIT_PARAMS)
+        )
         for idx in range(variant.n_tracks):
             golden[idx].append(vals[idx])
 
@@ -91,7 +96,7 @@ async def cocotb_render_and_verify_param_sweep_wav(dut):
     num_samples = len(schedule)
 
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0)
+    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0, adc_mode=0b01)
     captured, uo_frames = await capture_wav_tracks(
         adapter,
         num_samples,

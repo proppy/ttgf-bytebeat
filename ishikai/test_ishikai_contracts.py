@@ -238,6 +238,12 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
     south_pins = {line.strip() for line in south_section.splitlines() if line.strip()}
     assert {"grain_up", "grain_down"} <= south_pins
 
+    # `adc_mode[1:0]` gating contract: 8-bit ADCs clamp to 0 V in `00` (canonical defaults) and
+    # `01` (4b synth), and enable strictly when `adc_mode_sync[1]` is high (`10` 8b synth, `11` loopback).
+    assert re.search(r"wire\s+adc8_en\s*=\s*analog_en\s*&\s*adc_mode_sync\[1\]\s*;", sv), (
+        "Expected `wire adc8_en = analog_en & adc_mode_sync[1];` in ishikai/megabytebeat_macro.sv"
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. 3-Bank SPEF Disambiguation & 3-Macro Placement Invariants

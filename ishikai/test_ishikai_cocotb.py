@@ -185,9 +185,9 @@ async def cocotb_async_rst_n_during_clk_high_and_subcycle_ena_flush(dut):
 
     variant = VARIANTS["ishikai"]
     adapter = TopDutAdapter(dut, variant)
-    # 1. D2-03: Release `rst_n` in the middle of `clk == 1` with `cv4 = (0, 1, 14, 15)` in 4b
-    #    mirrored loopback (`adc_mode = 0b10`) and verify Sweep 1 acquires exact CVs (NOT [0,0,0,0]).
-    await adapter.init_in_reset(adc_mode=0b10, ena_during_reset=False)
+    # 1. D2-03: Release `rst_n` in the middle of `clk == 1` with `cv4 = (0, 1, 14, 15)` in combined
+    #    8-ch loopback (`adc_mode = 0b11`) and verify Sweep 1 acquires exact CVs (NOT [0,0,0,0]).
+    await adapter.init_in_reset(adc_mode=0b11, ena_during_reset=False)
     adapter.adc.set_codes([0, 1, 14, 15])
     adapter.adc.start()
     try:
@@ -370,7 +370,7 @@ async def cocotb_reset_wakeup_held_high_suppressed(dut):
 @cocotb.test()
 async def cocotb_sides_and_live_lut_sweep(dut):
     """Verify all 4 `Side` banks (all 24 tracks + DMM) across boundary CVs `(0,0,0,0)` & `(15,15,15,15)` and live sweeps."""
-    async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b01) as h:
         # Each 16-tick pass sweeps all 4 Side banks while latching the next CV vector at tick % 16 == 0:
         # Pass 0: INIT_PARAMS active, latches (0, 0, 0, 0)
         # Pass 1: (0, 0, 0, 0) active across all 24 tracks, latches (15, 15, 15, 15)
@@ -573,24 +573,53 @@ async def _wait_gclk_and_check_dacs(
 
 
 @cocotb.test()
-async def cocotb_adc8b_mode00_clamps_8b_ladders(dut):
-    """Verify `adc_mode=00` keeps all 4x 8-bit ADC ladders clamped to 0 while running 4-bit synth."""
+async def cocotb_adc8b_mode00_default_canonical_and_clamps_8b(dut):
+    """Verify `adc_mode=00` plays canonical `DEFAULT_PARAMS_24` across all 4 Sides ignoring ADCs and clamping 8b ladders."""
+    p4_a = (5, 1, 3, 2)
+    p4_b = (15, 0, 15, 0)
+    p8 = (0x2A, 0xFF, 0x80, 0x7F)
     async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b00) as h:
-        h.set_knobs((5, 1, 3, 2))
-        h.set_knobs_8b((0x2A, 0xFF, 0x80, 0x7F))
-        for _ in range(24):
-            await h.run_ticks(1)
+        h.set_knobs(p4_a)
+        h.set_knobs_8b(p8)
+        for side in (0, 1, 2, 3):
+            await h.run_ticks(4, side=side)
+            assert h.adc8 is not None and h.adc8.ladder_codes() == [0, 0, 0, 0], (
+                f"8b ADC ladders not clamped in mode 00: {h.adc8.ladder_codes()}"
+            )
+        # Switch both 4b and 8b CVs to opposite extremes; output must stay pinned to canonical defaults.
+        h.set_knobs(p4_b)
+        h.set_knobs_8b((0x00, 0x00, 0x00, 0x00))
+        for side in (0, 1, 2, 3):
+            await h.run_ticks(4, side=side)
             assert h.adc8 is not None and h.adc8.ladder_codes() == [0, 0, 0, 0], (
                 f"8b ADC ladders not clamped in mode 00: {h.adc8.ladder_codes()}"
             )
 
 
 @cocotb.test()
-async def cocotb_adc8b_mode01_synth_all_sides(dut):
-    """Verify `adc_mode=01` full 8-bit synth across Side A/B/Bonus at nominal, all-zero & all-ones 8b CVs."""
+async def cocotb_adc8b_mode01_4b_synth_and_clamps_8b(dut):
+    """Verify `adc_mode=01` runs live 4-bit ADC synth across Side A/B/Bonus while clamping 8-bit ADC ladders to 0."""
+    p4 = (5, 1, 3, 2)
+    p8 = (0x2A, 0xFF, 0x80, 0x7F)
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b01) as h:
+        h.set_knobs(p4)
+        h.set_knobs_8b(p8)
+        for side_idx, side in enumerate((0, 1, 2)):
+            wait = 24 if side_idx == 0 else 4
+            await _wait_gclk_and_check_dacs(
+                h, wait, adc_mode=0b01, params_4b=p4, params_8b=p8, side=side, check_frames=2
+            )
+            assert h.adc8 is not None and h.adc8.ladder_codes() == [0, 0, 0, 0], (
+                f"8b ADC ladders not clamped in mode 01: {h.adc8.ladder_codes()}"
+            )
+
+
+@cocotb.test()
+async def cocotb_adc8b_mode10_8b_synth_all_sides(dut):
+    """Verify `adc_mode=10` full 8-bit synth across Side A/B/Bonus at nominal, all-zero & all-ones 8b CVs."""
     p4 = (15, 0, 15, 0)
     p8 = (0x2A, 0x37, 0xA0, 0x81)
-    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b01) as h:
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
         h.set_knobs(p4)
         for vec_idx, vec_p8 in enumerate((p8, (0, 0, 0, 0), (255, 255, 255, 255))):
             h.set_knobs_8b(vec_p8)
@@ -602,7 +631,7 @@ async def cocotb_adc8b_mode01_synth_all_sides(dut):
                 await _wait_gclk_and_check_dacs(
                     h,
                     wait,
-                    adc_mode=0b01,
+                    adc_mode=0b10,
                     params_4b=p4,
                     params_8b=vec_p8,
                     side=side,
@@ -611,28 +640,15 @@ async def cocotb_adc8b_mode01_synth_all_sides(dut):
 
 
 @cocotb.test()
-async def cocotb_adc8b_mode10_4b_mirrored_loopback(dut):
-    """Verify `adc_mode=10` mirrors 4-bit ADCs across all 8 DACs while clamping 8-bit ADC ladders off."""
-    p4 = (1, 5, 9, 15)
-    p8 = (0xAA, 0x55, 0xFF, 0x12)
-    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
-        h.set_knobs(p4)
-        h.set_knobs_8b(p8)
-        await _wait_gclk_and_check_dacs(
-            h, 24, adc_mode=0b10, params_4b=p4, params_8b=p8, side=0, check_frames=2
-        )
-        assert h.adc8 is not None and h.adc8.ladder_codes() == [0, 0, 0, 0], (
-            f"8b ADC ladders not clamped in mode 10: {h.adc8.ladder_codes()}"
-        )
-
-
-@cocotb.test()
-async def cocotb_adc8b_mode11_8b_mirrored_loopback_and_boundaries(dut):
-    """Verify `adc_mode=11` mirrors 8-bit ADCs across all 8 DACs including boundary codes 0/1/127/128/254/255."""
-    p4 = (10, 2, 10, 0)
+async def cocotb_adc8b_mode11_combined_8ch_loopback_and_boundaries(dut):
+    """Verify `adc_mode=11` combined 8-ch loopback: `ua[4..7]=adc4<<4`, `ua[8..11]=adc8` including boundary codes."""
+    pairs = (
+        ((1, 5, 9, 15), (0, 1, 127, 128)),
+        ((0, 15, 7, 8), (254, 255, 0x2A, 0x81)),
+    )
     async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
-        h.set_knobs(p4)
-        for idx, p8 in enumerate(((0, 1, 127, 128), (254, 255, 0x2A, 0x81))):
+        for idx, (p4, p8) in enumerate(pairs):
+            h.set_knobs(p4)
             h.set_knobs_8b(p8)
             wait = _SETTLE_COLD_GCLK if idx == 0 else _SETTLE_MIDRUN_GCLK
             await _wait_gclk_and_check_dacs(
@@ -651,14 +667,16 @@ async def cocotb_adc8b_dynamic_mode_switch_and_ena_flush(dut):
         await _wait_gclk_and_check_dacs(
             h, 24, adc_mode=0b00, params_4b=p4, params_8b=p8, side=0, check_frames=1
         )
+        assert h.adc8 is not None and h.adc8.ladder_codes() == [0] * 4
         await _wait_gclk_and_check_dacs(
-            h, _SETTLE_COLD_GCLK, adc_mode=0b01, params_4b=p4, params_8b=p8, side=0, check_frames=1
+            h, 8, adc_mode=0b01, params_4b=p4, params_8b=p8, side=0, check_frames=1
+        )
+        assert h.adc8.ladder_codes() == [0] * 4
+        await _wait_gclk_and_check_dacs(
+            h, _SETTLE_COLD_GCLK, adc_mode=0b10, params_4b=p4, params_8b=p8, side=0, check_frames=1
         )
         await _wait_gclk_and_check_dacs(
-            h, 8, adc_mode=0b10, params_4b=p4, params_8b=p8, side=0, check_frames=1
-        )
-        await _wait_gclk_and_check_dacs(
-            h, _SETTLE_COLD_GCLK, adc_mode=0b11, params_4b=p4, params_8b=p8, side=0, check_frames=1
+            h, 8, adc_mode=0b11, params_4b=p4, params_8b=p8, side=0, check_frames=1
         )
 
         # Drop ena mid-sweep: clamps all 8 ADCs + 8 DACs to 0, then cleanly re-enables into mode 00.
@@ -722,13 +740,13 @@ async def _step_8b_hysteresis_sweep(
     for _ in range(gclk_samples):
         await RisingEdge(h.adapter.core_clk)
     await Timer(500, unit="ns")
-    return h.dac.codes()[:4]
+    return h.dac.codes()[4:8]
 
 
 @cocotb.test()
 async def cocotb_adc_hysteresis_4b_dither_suppression(dut):
     """Verify 4-bit ADC 1-LSB digital hysteresis suppresses mid-scale alternating dither."""
-    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
         # Sweep 1 (cold start): commits [7, 8, 5, 10] immediately; stage 1-LSB dither for Sweep 2.
         h.set_knobs((7, 8, 5, 10))
         assert await _step_4b_hysteresis_sweep(h, (8, 7, 6, 9)) == [
@@ -756,7 +774,7 @@ async def cocotb_adc_hysteresis_4b_dither_suppression(dut):
 @cocotb.test()
 async def cocotb_adc_hysteresis_4b_steady_tracking(dut):
     """Verify 4-bit ADC hysteresis commits steady 1-LSB moves on 2nd sweep and >=2-LSB steps immediately."""
-    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
         # Sweep 1 (cold start): commits [0, 0, 15, 15]; stage 1st steady 1-LSB move for Sweep 2.
         h.set_knobs((0, 0, 15, 15))
         assert await _step_4b_hysteresis_sweep(h, (1, 1, 14, 14)) == [
@@ -791,7 +809,7 @@ async def cocotb_adc_hysteresis_4b_steady_tracking(dut):
 @cocotb.test()
 async def cocotb_adc_hysteresis_4b_rail_boundaries(dut):
     """Verify 4-bit ADC rail codes `0`/`15` commit immediately while off-rail `0<->1`/`14<->15` dither holds."""
-    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
         # Sweep 1 (cold start): commits [0, 1, 14, 15]; stage [1, 0, 15, 14] for Sweep 2.
         h.set_knobs((0, 1, 14, 15))
         assert await _step_4b_hysteresis_sweep(h, (1, 0, 15, 14)) == [
@@ -829,7 +847,7 @@ async def cocotb_adc_hysteresis_8b_dither_suppression(dut):
     async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
         h.set_knobs((10, 2, 10, 0))
         h.set_knobs_8b((0, 127, 128, 255))
-        # Wait for 2-FF adc_mode_sync[0] to start Sweep 1 at step 0, then complete Sweep 1.
+        # Wait for 2-FF adc_mode_sync[1] to start Sweep 1 at step 0, then complete Sweep 1.
         await _wait_8b_step0(dut, h)
         assert await _step_8b_hysteresis_sweep(dut, h, (1, 128, 127, 254)) == [0, 127, 128, 255]
         # Sweep 2 (1-LSB dither): holds [0, 127, 128, 255]; stage return dither for Sweep 3.
@@ -919,7 +937,7 @@ def test_ishikai_grain_size() -> None:
 
 
 def test_ishikai_adc8b() -> None:
-    """Verify ISHI-KAI 4x 8-bit ramp ADCs and orthogonal `adc_mode[1:0]` (`00`/`01`/`10`/`11`) & flush."""
+    """Verify ISHI-KAI 4x 8-bit ramp ADCs and `adc_mode[1:0]` (`00`/`01`/`10`/`11`) & flush."""
     run_cocotb_test(
         "ishikai",
         test_module="ishikai.test_ishikai_cocotb",

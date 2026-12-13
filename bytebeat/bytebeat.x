@@ -635,12 +635,16 @@ pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
 }
 
 // Target-agnostic resolved bytebeat parameter bundle for all 24 tracks:
+//   - `use_defaults`: when true, each track muxes its 2-4 small parameter inputs against its
+//     compile-time constant `DEFAULT_PARAMS` *before* arithmetic (100% shared datapaths; constant-
+//     folds away completely in `opt_main` when statically false, e.g. Tiny Tapeout)
 //   - `base`: 4x 5-bit parameters for unaffected tracks & non-shift multipliers (0..15 in 4b, 0..31 in 8b)
 //   - `sh`: 4x 4-bit shift parameters (0..15 in both 4b and 8b) for the 13 tracks whose shifts would
 //     otherwise overflow >= 32 (T9, T12, T19, T20) or silence the upper 50% CV travel (T0, T3, T4,
 //     T5, T15, T17, T18, T20, T21, T22)
 //   - Per-formula wide parameters (mask/modulus/pattern) for T0, T1, T3, T5, T6, T8, T17, T21.
 pub struct SynthParams {
+    use_defaults: bool,
     base: Params,
     sh: Params4b,
     t0_mask: u8,
@@ -655,10 +659,28 @@ pub struct SynthParams {
 }
 
 impl SynthParams {
+    pub fn defaults() -> SynthParams {
+        SynthParams {
+            use_defaults: true,
+            base: Params { a: u5:0, b: u5:0, c: u5:0, d: u5:0 },
+            sh: Params4b { a: u4:0, b: u4:0, c: u4:0, d: u4:0 },
+            t0_mask: u8:0,
+            t1_m0: u8:0,
+            t1_m1: u9:0,
+            t3_mask: u8:0,
+            t5_d8: u8:0,
+            t6_d8: u8:0,
+            t8_pat32: u32:0,
+            t17_d8: u8:0,
+            t21_d8: u8:0,
+        }
+    }
+
     pub fn from_4b(packed: u16) -> SynthParams {
         let base = Params::unpack(packed);
         let sh = Params4b::unpack(packed);
         SynthParams {
+            use_defaults: false,
             base,
             sh,
             t0_mask: The42Melody::MASK_LUT[sh.a],
@@ -678,6 +700,7 @@ impl SynthParams {
         let p2 = params_8b[16+:u8];
         let p3 = params_8b[24+:u8];
         SynthParams {
+            use_defaults: false,
             base: Params::unpack_8b_hi(params_8b),
             sh: Params4b::unpack_8b_hi(params_8b),
             t0_mask: p0,
@@ -693,33 +716,103 @@ impl SynthParams {
     }
 }
 
+fn select_base(use_def: bool, def_packed: u16, live: Params) -> Params {
+    if use_def { Params::unpack(def_packed) } else { live }
+}
+
+fn select_sh(use_def: bool, def_packed: u16, live: Params4b) -> Params4b {
+    if use_def { Params4b::unpack(def_packed) } else { live }
+}
+
 // Evaluate all 24 tracks from a resolved `SynthParams` bundle (single shared datapath per track;
-// `opt_main` dead-code-eliminates tracks >= `N_TRACKS` after slicing).
+// `opt_main` dead-code-eliminates tracks >= `N_TRACKS` after slicing and constant-folds
+// `use_defaults == false` away completely when unused).
 pub fn all_samples_with(t: u32, sp: SynthParams) -> u8[N_TRACKS_24] {
+    let d = sp.use_defaults;
+    let d0 = SynthParams::from_4b(The42Melody::DEFAULT_PARAMS);
+    let d1 = SynthParams::from_4b(FractalTrees::DEFAULT_PARAMS);
+    let d3 = SynthParams::from_4b(ATuneToShare::DEFAULT_PARAMS);
+    let p4 = select_base(d, SierpinskiHarmony::DEFAULT_PARAMS, sp.base);
+    let sh4 = select_sh(d, SierpinskiHarmony::DEFAULT_PARAMS, sp.sh);
+    let d5 = SynthParams::from_4b(ViznutOrig::DEFAULT_PARAMS);
+    let d6 = SynthParams::from_4b(LostInSpace::DEFAULT_PARAMS);
+    let d8 = SynthParams::from_4b(RrrolaCa98::DEFAULT_PARAMS);
+    let p9 = select_base(d, StreetSurfer::DEFAULT_PARAMS, sp.base);
+    let sh9 = select_sh(d, StreetSurfer::DEFAULT_PARAMS, sp.sh);
+    let sh12 = select_sh(d, Crowd::DEFAULT_PARAMS, sp.sh);
+    let p15 = select_base(d, ChildSwings::DEFAULT_PARAMS, sp.base);
+    let sh15 = select_sh(d, ChildSwings::DEFAULT_PARAMS, sp.sh);
+    let d17 = SynthParams::from_4b(Tejeez123::DEFAULT_PARAMS);
+    let p18 = select_base(d, EightBitEcho::DEFAULT_PARAMS, sp.base);
+    let sh18 = select_sh(d, EightBitEcho::DEFAULT_PARAMS, sp.sh);
+    let p19 = select_base(d, HardLevel::DEFAULT_PARAMS, sp.base);
+    let sh19 = select_sh(d, HardLevel::DEFAULT_PARAMS, sp.sh);
+    let p20 = select_base(d, Tejeez1st::DEFAULT_PARAMS, sp.base);
+    let sh20 = select_sh(d, Tejeez1st::DEFAULT_PARAMS, sp.sh);
+    let d21 = SynthParams::from_4b(Visy1st::DEFAULT_PARAMS);
+    let sh22 = select_sh(d, DmmRamp::DEFAULT_PARAMS, sp.sh);
     [
-        The42Melody::eval(t, sp.t0_mask, sp.sh.c),
-        FractalTrees::eval(t, sp.t1_m0, sp.t1_m1),
-        UntitledDroid::sample(t, sp.base),
-        ATuneToShare::eval(t, sp.sh.a, sp.sh.b, sp.t3_mask),
-        SierpinskiHarmony::eval(t, sp.base.a, sp.sh.b, sp.base.c, sp.sh.d),
-        ViznutOrig::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t5_d8),
-        LostInSpace::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t6_d8),
-        ViznutMelody::sample(t, sp.base),
-        RrrolaCa98::eval(t, sp.t8_pat32),
-        StreetSurfer::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
-        ViznutXpansiveVarjo::sample(t, sp.base),
-        StimmerMelody::sample(t, sp.base),
-        Crowd::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.sh.d),
-        Neurofunk::sample(t, sp.base),
-        AliensEncounterDrums::sample(t, sp.base),
-        ChildSwings::eval(t, sp.sh.a, sp.base.b, sp.sh.c, sp.base.d),
-        StephthDrums::sample(t, sp.base),
-        Tejeez123::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t17_d8),
-        EightBitEcho::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
-        HardLevel::eval(t, sp.base.a, sp.base.b, sp.sh.c, sp.sh.d),
-        Tejeez1st::eval(t, sp.sh.a, sp.sh.b, sp.base.c, sp.sh.d),
-        Visy1st::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t21_d8),
-        DmmRamp::eval(t, sp.sh.a),
+        The42Melody::eval(
+            t,
+            if d { d0.t0_mask } else { sp.t0_mask },
+            if d { d0.sh.c } else { sp.sh.c },
+        ),
+        FractalTrees::eval(
+            t,
+            if d { d1.t1_m0 } else { sp.t1_m0 },
+            if d { d1.t1_m1 } else { sp.t1_m1 },
+        ),
+        UntitledDroid::sample(t, select_base(d, UntitledDroid::DEFAULT_PARAMS, sp.base)),
+        ATuneToShare::eval(
+            t,
+            if d { d3.sh.a } else { sp.sh.a },
+            if d { d3.sh.b } else { sp.sh.b },
+            if d { d3.t3_mask } else { sp.t3_mask },
+        ),
+        SierpinskiHarmony::eval(t, p4.a, sh4.b, p4.c, sh4.d),
+        ViznutOrig::eval(
+            t,
+            if d { d5.sh.a } else { sp.sh.a },
+            if d { d5.sh.b } else { sp.sh.b },
+            if d { d5.sh.c } else { sp.sh.c },
+            if d { d5.t5_d8 } else { sp.t5_d8 },
+        ),
+        LostInSpace::eval(
+            t,
+            if d { d6.base.a } else { sp.base.a },
+            if d { d6.base.b } else { sp.base.b },
+            if d { d6.base.c } else { sp.base.c },
+            if d { d6.t6_d8 } else { sp.t6_d8 },
+        ),
+        ViznutMelody::sample(t, select_base(d, ViznutMelody::DEFAULT_PARAMS, sp.base)),
+        RrrolaCa98::eval(t, if d { d8.t8_pat32 } else { sp.t8_pat32 }),
+        StreetSurfer::eval(t, sh9.a, sh9.b, sh9.c, p9.d),
+        ViznutXpansiveVarjo::sample(t, select_base(d, ViznutXpansiveVarjo::DEFAULT_PARAMS, sp.base)),
+        StimmerMelody::sample(t, select_base(d, StimmerMelody::DEFAULT_PARAMS, sp.base)),
+        Crowd::eval(t, sh12.a, sh12.b, sh12.c, sh12.d),
+        Neurofunk::sample(t, select_base(d, Neurofunk::DEFAULT_PARAMS, sp.base)),
+        AliensEncounterDrums::sample(
+            t, select_base(d, AliensEncounterDrums::DEFAULT_PARAMS, sp.base)),
+        ChildSwings::eval(t, sh15.a, p15.b, sh15.c, p15.d),
+        StephthDrums::sample(t, select_base(d, StephthDrums::DEFAULT_PARAMS, sp.base)),
+        Tejeez123::eval(
+            t,
+            if d { d17.sh.a } else { sp.sh.a },
+            if d { d17.sh.b } else { sp.sh.b },
+            if d { d17.sh.c } else { sp.sh.c },
+            if d { d17.t17_d8 } else { sp.t17_d8 },
+        ),
+        EightBitEcho::eval(t, sh18.a, sh18.b, sh18.c, p18.d),
+        HardLevel::eval(t, p19.a, p19.b, sh19.c, sh19.d),
+        Tejeez1st::eval(t, sh20.a, sh20.b, p20.c, sh20.d),
+        Visy1st::eval(
+            t,
+            if d { d21.sh.a } else { sp.sh.a },
+            if d { d21.sh.b } else { sp.sh.b },
+            if d { d21.sh.c } else { sp.sh.c },
+            if d { d21.t21_d8 } else { sp.t21_d8 },
+        ),
+        DmmRamp::eval(t, sh22.a),
         DmmStaircase::sample(t, sp.base),
     ]
 }
@@ -1188,4 +1281,22 @@ fn synth_params_8b_u4_shift_clamp_test() {
     assert_eq(out20[19] != out21[19], true);
 }
 
-
+#[test]
+fn synth_params_defaults_24_tracks_parity_test() {
+    // Verify `SynthParams::defaults()` matches per-track canonical `DEFAULT_PARAMS_24[i]`
+    // bit-exact across all 24 tracks and ignores all live parameter fields when `use_defaults`.
+    let ts = u32[8]:[
+        u32:0, u32:1, u32:255, u32:1024, u32:4096, u32:16384, u32:524288, u32:0xffffffff,
+    ];
+    let sp_def = SynthParams::defaults();
+    let sp_dirty = SynthParams { use_defaults: true, ..SynthParams::from_8b(u32:0xdeadbeef) };
+    for (ti, _): (u32, ()) in u32:0..u32:8 {
+        let t = ts[ti];
+        let got = all_samples_with(t, sp_def);
+        let got_dirty = all_samples_with(t, sp_dirty);
+        assert_eq(got, got_dirty);
+        for (i, _): (u32, ()) in u32:0..N_TRACKS_24 {
+            assert_eq(got[i], samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[i])[i]);
+        }(());
+    }(());
+}

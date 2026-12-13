@@ -184,7 +184,7 @@ impl SynthTransport {
         }
     }
 
-    pub fn step<N_TRACKS: u32>(
+    pub fn step<N_TRACKS: u32, DEFAULT_PRESETS: bool = {false}>(
         self,
         st: SynthTick,
         step_rising: bool,
@@ -193,7 +193,12 @@ impl SynthTransport {
     ) -> (Self, SynthFrame<N_TRACKS>) {
         let sample_tick = self.sample_cnt == u2:3;
         let t_eff = const if GRAIN_CTRL { self.t + (self.grain_off as u32) } else { self.t };
-        let pcm = bytebeat::samples_with<N_TRACKS>(t_eff, st.params);
+        let sp = const if DEFAULT_PRESETS {
+            st.params
+        } else {
+            bytebeat::SynthParams { use_defaults: false, ..st.params }
+        };
+        let pcm = bytebeat::samples_with<N_TRACKS>(t_eff, sp);
         let (next_t, next_grain_off, next_grain_sel) = const if GRAIN_CTRL {
             advance_grain(
                 self.t, self.grain_off, self.grain_sel, sample_tick, step_rising, step_mode, t_rst,
@@ -218,14 +223,18 @@ impl SynthTransport {
 }
 
 // Target-agnostic bytebeat synthesizer state (transport + `/4` audio strobe + registered `pcm` frame).
-pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub struct MegaBytebeatState<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     transport: SynthTransport<GRAIN_CTRL>,
     pcm: u8[N_TRACKS],
 }
 
 impl MegaBytebeatState {
     pub fn new() -> Self {
-        MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+        MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS> {
             transport: SynthTransport<GRAIN_CTRL>::new(),
             pcm: u8[N_TRACKS]:[0, ...],
         }
@@ -239,10 +248,13 @@ impl MegaBytebeatState {
         t_rst: bool,
     ) -> (Self, u8[N_TRACKS]) {
         let (next_transport, frame) =
-            self.transport.step<N_TRACKS>(st, step_rising, step_mode, t_rst);
+            self.transport.step<N_TRACKS, DEFAULT_PRESETS>(st, step_rising, step_mode, t_rst);
         let next_pcm = if frame.sample_tick { frame.pcm } else { self.pcm };
         (
-            MegaBytebeatState<N_TRACKS, GRAIN_CTRL> { transport: next_transport, pcm: next_pcm },
+            MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS> {
+                transport: next_transport,
+                pcm: next_pcm,
+            },
             self.pcm,
         )
     }
@@ -251,7 +263,11 @@ impl MegaBytebeatState {
 // Target-agnostic multi-track bytebeat synthesizer engine (`SynthTransport<GRAIN_CTRL>` +
 // `N_TRACKS` pure formulas). Emits `SynthFrame<N_TRACKS> { sample_tick, pcm }` before frame
 // latching so targets can mux pre-latch paths into one shared `pcm` bank.
-pub proc MegaBytebeatSynth<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub proc MegaBytebeatSynth<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     synth_tick_r: chan<SynthTick> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
@@ -287,7 +303,8 @@ impl MegaBytebeatSynth {
         let (tok_r, t_rst) = recv(join(), self.t_rst_r);
         let tok = join(tok_st, tok_s, tok_m, tok_r);
 
-        let (next_transport, frame) = transport.step<N_TRACKS>(st, step_rising, step_mode, t_rst);
+        let (next_transport, frame) =
+            transport.step<N_TRACKS, DEFAULT_PRESETS>(st, step_rising, step_mode, t_rst);
 
         send(tok, self.frame_s, frame);
         write(self.transport, next_transport);
@@ -295,13 +312,17 @@ impl MegaBytebeatSynth {
 }
 
 // Target-agnostic multi-track bytebeat core proc (transport + `/4` strobe + formula engine + PCM register).
-pub proc MegaBytebeatCore<N_TRACKS: u32, GRAIN_CTRL: bool> {
+pub proc MegaBytebeatCore<
+    N_TRACKS: u32,
+    GRAIN_CTRL: bool,
+    DEFAULT_PRESETS: bool = {false},
+> {
     synth_tick_r: chan<SynthTick> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
     t_rst_r: chan<bool> in,
     pcm_s: chan<u8[N_TRACKS]> out,
-    state: MegaBytebeatState<N_TRACKS, GRAIN_CTRL>,
+    state: MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS>,
 }
 
 impl MegaBytebeatCore {
@@ -318,7 +339,7 @@ impl MegaBytebeatCore {
             step_mode_r,
             t_rst_r,
             pcm_s,
-            state: MegaBytebeatState<N_TRACKS, GRAIN_CTRL>::new(),
+            state: MegaBytebeatState<N_TRACKS, GRAIN_CTRL, DEFAULT_PRESETS>::new(),
         }
     }
 

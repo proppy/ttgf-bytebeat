@@ -28,12 +28,13 @@ V_RST_JACK jack_rst_n 0 PWL(0 0.0  50u 0.0  50.1u 5.0)
 R_RST_PROT jack_rst_n pad_rst_n 1k
 XPAD_RST vdd_io vss_io pad_rst_n vss_io vss_io vdd_core vss_core rst_n_core gf180mcu_fd_io__in_s
 
-* 3) Enable & adc_mode[1:0] pads with internal pull-downs (PD=vdd_core, default 00 when unconnected)
+* 3) Enable & adc_mode[1:0] pads with internal pull-downs (PD=vdd_core, default 00 = canonical defaults when unconnected;
+*    mode 01 = SYNTH_4B exercises live 4-bit CV sweeps while clamping 8-bit ADCs to 0 V)
 V_ENA jack_ena 0 5.0
 R_ENA_PROT jack_ena pad_ena 1k
 XPAD_ENA vdd_io vss_io pad_ena vdd_core vss_io vdd_core vss_core ena_core gf180mcu_fd_io__in_s
 
-V_MODE0 jack_mode0 0 0.0
+V_MODE0 jack_mode0 0 5.0
 V_MODE1 jack_mode1 0 0.0
 R_MODE0 jack_mode0 pad_mode0 1k
 R_MODE1 jack_mode1 pad_mode1 1k

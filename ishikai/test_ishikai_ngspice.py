@@ -6,8 +6,8 @@ Compiles the real ISHI-KAI macro (`ishikai/megabytebeat_macro.sv`) + XLS `megaby
 `adc_ramp_8b` + `clk_div` RTL via `ngspice vlnggen`, runs closed-loop ngspice transient
 simulations with GF180MCU Schmitt/analog pads, Magic PEX 4-bit & 8-bit ADC + 8-bit DAC ladders,
 optional post-PnR SPEF RC, 0.15 Ohm bondwires, and 220 pF cable loads, and evaluates:
-  1. Untouched `adc_mode=00` baseline (7 tests)
-  2. 8-bit ramp ADC modes (`adc_mode=11` loopback & `adc_mode=01` standalone bytebeat, 4 tests)
+  1. Live 4-bit ADC `adc_mode=01` baseline (7 tests)
+  2. 8-bit ramp ADC modes (`adc_mode=11` combined 8-ch loopback & `adc_mode=10` 8-bit bytebeat, 4 tests)
   3. 8.000 MHz `XPAD_CLK` + real XLS `ClkDiv250` + `u_icg`/`u_icg_adc` stagger & flush (2 tests)
 """
 
@@ -93,7 +93,7 @@ _A_IN_MAP: dict[str, str] = {
 def _make_clk_div_bypass_v(*, div10: bool) -> str:
     """Return behavioral `clk_div` matching XLS `ClkDiv250` ports (`_en_r`, `_tick_en_s`, `_tick_adc_s`).
 
-    - `div10=False` (baseline `adc_mode=00` @ 32 kHz): 1:1 pass-through on both ticks so the
+    - `div10=False` (4-bit baseline `adc_mode=01` @ 32 kHz): 1:1 pass-through on both ticks so the
       2.185 ms baseline transient runs with bit-identical `gclk` timing and zero ngspice slowdown.
     - `div10=True` (8-bit ADC modes @ 320 kHz): exact `/10` second stage (`tick_adc = 320 kHz`,
       `tick_en = 32 kHz` rising-edge coincident with `tick_adc`).
@@ -169,10 +169,10 @@ class CosimRun:
     def row_at(self, t_us: float) -> list[float]:
         return min(self.rows, key=lambda r: abs(r[0] * 1e6 - t_us))
 
-    def decode_abcd(self, row: list[float]) -> list[int]:
+    def decode_abcd(self, row: list[float], base_idx: int = 6) -> list[int]:
         out = []
         for ch in range(4):
-            base = 6 + ch * 4
+            base = base_idx + ch * 4
             val = 0
             for bit in range(4):
                 val = (val << 1) | (1 if self.sig(row, base + bit) > 2.5 else 0)
@@ -367,8 +367,8 @@ def _eval_tracks_py(t_idx: int, a: int, b: int, c: int, d: int) -> list[int]:
     return formulas.eval_tracks_24(t_idx, a, b, c, d)[:TRACKS]
 
 
-def _eval_tracks_mode01_py(t_idx: int, p0: int, p1: int, p2: int, p3: int) -> list[int]:
-    return formulas.eval_tracks_24_adc8b(t_idx, 0b01, (0, 0, 0, 0), (p0, p1, p2, p3))[:TRACKS]
+def _eval_tracks_mode10_py(t_idx: int, p0: int, p1: int, p2: int, p3: int) -> list[int]:
+    return formulas.eval_tracks_24_adc8b(t_idx, 0b10, (0, 0, 0, 0), (p0, p1, p2, p3))[:TRACKS]
 
 
 def _prepare_cosim_dir(work_dir: Path, *, div10: bool) -> tuple[str, str, str, str | None]:
@@ -536,13 +536,19 @@ def _make_adc8_spice_deck(
     cv8_volts: tuple[float, float, float, float],
     tran_stop_us: int,
     dat_name: str,
+    cv4_volts: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> str:
     """Build 320 kHz (`/10` bypass) GF180MCU padring SPICE deck for 8-bit ADC modes."""
     v_m0 = 5.0 if (adc_mode & 1) else 0.0
     v_m1 = 5.0 if (adc_mode & 2) else 0.0
     euro_cols = " ".join(f"v(euro_out_{k})" for k in range(TRACKS))
     p8_cols = " ".join(f"v(a_dbg_p{ch}_{bit})" for ch in range(4) for bit in range(7, -1, -1))
-    save_vecs = f"v(vdd_core) v(vss_core) i(VSUP) v(a_dbg_sample_tick) {euro_cols} {p8_cols}"
+    p4_cols = " ".join(
+        f"v(a_dbg_{ch}_{bit})" for ch in ("a", "b", "c", "d") for bit in range(3, -1, -1)
+    )
+    save_vecs = (
+        f"v(vdd_core) v(vss_core) i(VSUP) v(a_dbg_sample_tick) {euro_cols} {p8_cols} {p4_cols}"
+    )
     dac_pads = "\n".join(
         f"XPAD_DAC{k} pad_dac_{k} vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0"
         for k in range(TRACKS)
@@ -589,11 +595,11 @@ V_MODE0 adc_mode_0_core 0 {v_m0:.1f}
 V_MODE1 adc_mode_1_core 0 {v_m1:.1f}
 V_BPM bpm_core 0 0.0
 
-* 4x 4-bit ADC inputs tied 0 V during 8-bit mode checks (zero crowbar during reset)
-V_CV0 cv_0 0 0.0
-V_CV1 cv_1 0 0.0
-V_CV2 cv_2 0 0.0
-V_CV3 cv_3 0 0.0
+* 4x 4-bit ADC inputs held 0 V during reset (0..22us) to avoid mid-rail crowbar, then stepped to cv4_volts
+V_CV0 cv_0 0 PWL(0 0.0  22u 0.0  23u {cv4_volts[0]:.4f})
+V_CV1 cv_1 0 PWL(0 0.0  22u 0.0  23u {cv4_volts[1]:.4f})
+V_CV2 cv_2 0 PWL(0 0.0  22u 0.0  23u {cv4_volts[2]:.4f})
+V_CV3 cv_3 0 PWL(0 0.0  22u 0.0  23u {cv4_volts[3]:.4f})
 R_CV0 cv_0 pad_adc_0 {{cv_r_src}}
 R_CV1 cv_1 pad_adc_1 {{cv_r_src}}
 R_CV2 cv_2 pad_adc_2 {{cv_r_src}}
@@ -648,6 +654,7 @@ quit
 """
 
 
+_LOOPBACK_CV4_V = (0.35, 1.60, 3.00, 4.80)
 _LOOPBACK_CV8_V = (0.50, 1.60, 2.80, 4.10)
 # p8 ~= [218.02, 19.96, 19.96, 137.88] -> [0xDA, 0x14, 0x14, 0x8A] (top-5-bit u5 = [27, 2, 2, 17]):
 # - p0 (218.02) and p3 (137.88) centered at 4k+2 with b5==c5==2 (p1,p2 centered at 8k+4 in [16..23]):
@@ -741,6 +748,7 @@ def _heavy_cosim_futures(
                 loop_deck.write_text(
                     _make_adc8_spice_deck(
                         adc_mode=0b11,
+                        cv4_volts=_LOOPBACK_CV4_V,
                         cv8_volts=_LOOPBACK_CV8_V,
                         tran_stop_us=1120,
                         dat_name="test_cosim_loopback.dat",
@@ -762,7 +770,7 @@ def _heavy_cosim_futures(
                 synth_deck = synth_dir / "test_cosim_8b_synth.spice"
                 synth_deck.write_text(
                     _make_adc8_spice_deck(
-                        adc_mode=0b01,
+                        adc_mode=0b10,
                         cv8_volts=_SYNTH8_CV8_V,
                         tran_stop_us=1350,
                         dat_name="test_cosim_8b_synth.dat",
@@ -784,19 +792,19 @@ def _heavy_cosim_futures(
 
 @pytest.fixture(scope="module")
 def cosim_run(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
-    """Memoized 2.185 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
+    """Memoized 2.185 ms `adc_mode=01` 4-bit baseline ngspice d_cosim simulation."""
     return _heavy_cosim_futures["cosim_run"].result()
 
 
 @pytest.fixture(scope="module")
 def cosim_run_loopback(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
-    """Memoized 1.12 ms `adc_mode=11` (320 kHz `/10`) 8-bit ADC -> 8-bit DAC loopback co-sim."""
+    """Memoized 1.12 ms `adc_mode=11` (320 kHz `/10`) combined 8-ch (4b + 8b) ADC -> DAC loopback co-sim."""
     return _heavy_cosim_futures["cosim_run_loopback"].result()
 
 
 @pytest.fixture(scope="module")
 def cosim_run_8b_synth(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
-    """Memoized 1.35 ms `adc_mode=01` (320 kHz `/10`) 4x 8-bit standalone bytebeat co-sim."""
+    """Memoized 1.35 ms `adc_mode=10` (320 kHz `/10`) 4x 8-bit standalone bytebeat co-sim."""
     return _heavy_cosim_futures["cosim_run_8b_synth"].result()
 
 
@@ -841,7 +849,7 @@ def cosim_run_clkdiv(_clkdiv_env: tuple[Path, Path]) -> CosimRun:
 
 
 # =============================================================================
-# Untouched Baseline `adc_mode=00` Tests (All 8 ADCs + 8 DACs Physically Wired)
+# Live 4-Bit ADC Baseline `adc_mode=01` Tests (All 8 ADCs + 8 DACs Physically Wired)
 # =============================================================================
 
 
@@ -1060,22 +1068,26 @@ def test_adc8b_standby_power_gating(cosim_run_loopback: CosimRun):
 
 
 def test_adc8b_analog_loopback(cosim_run_loopback: CosimRun):
-    """Verify closed-loop `adc_mode=11` mirrored loopback `ua[12..15] -> ua[4..11]` (±2 LSB ADC, <1 LSB DAC)."""
+    """Verify closed-loop `adc_mode=11` combined 8-ch loopback: `ua[4..7]=adc4<<4`, `ua[8..11]=adc8`."""
     r_end = cosim_run_loopback.row_at(1100.0)
     got_p8 = cosim_run_loopback.decode_p8(r_end, base_idx=4 + TRACKS)
+    got_p4 = cosim_run_loopback.decode_abcd(r_end, base_idx=4 + TRACKS + 32)
+    assert got_p4[0] == 1 and got_p4[1] == 5 and got_p4[2] in (9, 10) and got_p4[3] == 15, (
+        f"4b loopback ADC codes unexpected for {_LOOPBACK_CV4_V}: got {got_p4}"
+    )
     for ch, vin in enumerate(_LOOPBACK_CV8_V):
         exp_code = max(0, min(255, round((vin - ADC8_V_TRIP0) / ADC8_LSB_V)))
         assert abs(got_p8[ch] - exp_code) <= 2, (
             f"8b ADC ch{ch} (V_in={vin:.2f}V): got code {got_p8[ch]}, "
             f"expected {exp_code} ±2 LSB (physical V_M=2.4175V model)"
         )
-    for ch in range(TRACKS):
-        code = got_p8[ch % 4]
+    expected_dac_codes = [c << 4 for c in got_p4] + list(got_p8)
+    for ch, code in enumerate(expected_dac_codes):
         v_meas = cosim_run_loopback.sig(r_end, 4 + ch)
         v_exp = (code / 255.0) * 4.9803 * EURO_GAIN
         err_lsb = abs(v_meas - v_exp) / EURO_LSB_V
         assert err_lsb < 1.0, (
-            f"8b loopback DAC ch{ch} (code={code}): v_meas={v_meas:.4f}V, "
+            f"Combined loopback DAC ch{ch} (code={code}): v_meas={v_meas:.4f}V, "
             f"v_exp={v_exp:.4f}V, err={err_lsb:.3f} LSB >= 1.0 LSB"
         )
 
@@ -1091,7 +1103,7 @@ def test_adc8b_shared_supply_rail_bounce(cosim_run_loopback: CosimRun):
 
 
 def test_adc8b_standalone_bytebeat_waveform(cosim_run_8b_synth: CosimRun):
-    """Verify closed-loop `adc_mode=01` 8-track Side A bytebeat matches golden formulas (< 1 LSB)."""
+    """Verify closed-loop `adc_mode=10` 8-track Side A bytebeat matches golden formulas (< 1 LSB)."""
     tick_times_us = cosim_run_8b_synth.sample_tick_times_us(tick_idx=3, min_t_us=25.0)
     assert len(tick_times_us) >= 9, f"Expected >= 9 sample_tick pulses, got {len(tick_times_us)}"
 
@@ -1112,14 +1124,14 @@ def test_adc8b_standalone_bytebeat_waveform(cosim_run_8b_synth: CosimRun):
         for ch, vin in enumerate(_SYNTH8_CV8_V):
             exp_code = max(0, min(255, round((vin - ADC8_V_TRIP0) / ADC8_LSB_V)))
             assert abs(got_p8[ch] - exp_code) <= 2, (
-                f"Mode 01 8b ADC ch{ch} (sample_t={sample_t}, V_in={vin:.2f}V): "
+                f"Mode 10 8b ADC ch{ch} (sample_t={sample_t}, V_in={vin:.2f}V): "
                 f"got code {got_p8[ch]}, expected {exp_code} ±2 LSB (physical V_M=2.4175V model)"
             )
         p0, p1, p2, p3 = got_p8
         assert p2 >= 16, (
             f"Expected p2 >= 16 to exercise c5=2 and non-zero ATuneToShare mask, got p2={p2}"
         )
-        exp_codes = _eval_tracks_mode01_py(sample_t, p0, p1, p2, p3)
+        exp_codes = _eval_tracks_mode10_py(sample_t, p0, p1, p2, p3)
         for k in range(TRACKS):
             if exp_codes[k] > 0:
                 track_nonzero[k] = True
@@ -1137,11 +1149,11 @@ def test_adc8b_standalone_bytebeat_waveform(cosim_run_8b_synth: CosimRun):
 
     assert checked_frames >= 2, f"Expected >= 2 post-latch 8b synth frames, got {checked_frames}"
     assert all(track_nonzero), (
-        f"Mode 01 track(s) stayed 0 across all {checked_frames} checked frames: "
+        f"Mode 10 track(s) stayed 0 across all {checked_frames} checked frames: "
         f"track_nonzero={track_nonzero}"
     )
     assert max_err_lsb < 1.0, (
-        f"Mode 01 analog DAC error {max_err_lsb:.3f} LSB >= 1.0 LSB ({worst_info})"
+        f"Mode 10 analog DAC error {max_err_lsb:.3f} LSB >= 1.0 LSB ({worst_info})"
     )
 
 
