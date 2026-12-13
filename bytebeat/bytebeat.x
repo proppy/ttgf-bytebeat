@@ -634,7 +634,7 @@ pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
     array_slice(all_samples(t, Params::unpack(packed_params)), u32:0, u8[N_TRACKS]:[u8:0, ...])
 }
 
-// Target-agnostic resolved bytebeat parameter bundle for all 24 tracks:
+// Target-agnostic resolved bytebeat parameter bundle for a single track (or uniform broadcast):
 //   - `base`: 4x 5-bit parameters for unaffected tracks & non-shift multipliers (0..15 in 4b, 0..31 in 8b)
 //   - `sh`: 4x 4-bit shift parameters (0..15 in both 4b and 8b) for the 13 tracks whose shifts would
 //     otherwise overflow >= 32 (T9, T12, T19, T20) or silence the upper 50% CV travel (T0, T3, T4,
@@ -693,39 +693,63 @@ impl SynthParams {
     }
 }
 
-// Evaluate all 24 tracks from a resolved `SynthParams` bundle (single shared datapath per track;
-// `opt_main` dead-code-eliminates tracks >= `N_TRACKS` after slicing).
-pub fn all_samples_with(t: u32, sp: SynthParams) -> u8[N_TRACKS_24] {
+pub type TrackParams24 = SynthParams[N_TRACKS_24];
+
+pub fn default_track_params() -> TrackParams24 {
+    for (i, acc): (u32, TrackParams24) in u32:0..N_TRACKS_24 {
+        update(acc, i, SynthParams::from_4b(DEFAULT_PARAMS_24[i]))
+    }(TrackParams24:[SynthParams::from_4b(u16:0), ...])
+}
+
+pub fn broadcast_4b(packed: u16) -> TrackParams24 {
+    TrackParams24:[SynthParams::from_4b(packed), ...]
+}
+
+pub fn broadcast_8b(params_8b: u32) -> TrackParams24 {
+    TrackParams24:[SynthParams::from_8b(params_8b), ...]
+}
+
+// Evaluate all 24 tracks from per-track resolved `TrackParams24` (single shared datapath per track;
+// `opt_main` prunes unused fields per track and dead-code-eliminates tracks >= `N_TRACKS`).
+pub fn all_samples_with_tracks(t: u32, tp: TrackParams24) -> u8[N_TRACKS_24] {
     [
-        The42Melody::eval(t, sp.t0_mask, sp.sh.c),
-        FractalTrees::eval(t, sp.t1_m0, sp.t1_m1),
-        UntitledDroid::sample(t, sp.base),
-        ATuneToShare::eval(t, sp.sh.a, sp.sh.b, sp.t3_mask),
-        SierpinskiHarmony::eval(t, sp.base.a, sp.sh.b, sp.base.c, sp.sh.d),
-        ViznutOrig::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t5_d8),
-        LostInSpace::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t6_d8),
-        ViznutMelody::sample(t, sp.base),
-        RrrolaCa98::eval(t, sp.t8_pat32),
-        StreetSurfer::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
-        ViznutXpansiveVarjo::sample(t, sp.base),
-        StimmerMelody::sample(t, sp.base),
-        Crowd::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.sh.d),
-        Neurofunk::sample(t, sp.base),
-        AliensEncounterDrums::sample(t, sp.base),
-        ChildSwings::eval(t, sp.sh.a, sp.base.b, sp.sh.c, sp.base.d),
-        StephthDrums::sample(t, sp.base),
-        Tejeez123::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t17_d8),
-        EightBitEcho::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
-        HardLevel::eval(t, sp.base.a, sp.base.b, sp.sh.c, sp.sh.d),
-        Tejeez1st::eval(t, sp.sh.a, sp.sh.b, sp.base.c, sp.sh.d),
-        Visy1st::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t21_d8),
-        DmmRamp::eval(t, sp.sh.a),
-        DmmStaircase::sample(t, sp.base),
+        The42Melody::eval(t, tp[0].t0_mask, tp[0].sh.c),
+        FractalTrees::eval(t, tp[1].t1_m0, tp[1].t1_m1),
+        UntitledDroid::sample(t, tp[2].base),
+        ATuneToShare::eval(t, tp[3].sh.a, tp[3].sh.b, tp[3].t3_mask),
+        SierpinskiHarmony::eval(t, tp[4].base.a, tp[4].sh.b, tp[4].base.c, tp[4].sh.d),
+        ViznutOrig::eval(t, tp[5].sh.a, tp[5].sh.b, tp[5].sh.c, tp[5].t5_d8),
+        LostInSpace::eval(t, tp[6].base.a, tp[6].base.b, tp[6].base.c, tp[6].t6_d8),
+        ViznutMelody::sample(t, tp[7].base),
+        RrrolaCa98::eval(t, tp[8].t8_pat32),
+        StreetSurfer::eval(t, tp[9].sh.a, tp[9].sh.b, tp[9].sh.c, tp[9].base.d),
+        ViznutXpansiveVarjo::sample(t, tp[10].base),
+        StimmerMelody::sample(t, tp[11].base),
+        Crowd::eval(t, tp[12].sh.a, tp[12].sh.b, tp[12].sh.c, tp[12].sh.d),
+        Neurofunk::sample(t, tp[13].base),
+        AliensEncounterDrums::sample(t, tp[14].base),
+        ChildSwings::eval(t, tp[15].sh.a, tp[15].base.b, tp[15].sh.c, tp[15].base.d),
+        StephthDrums::sample(t, tp[16].base),
+        Tejeez123::eval(t, tp[17].sh.a, tp[17].sh.b, tp[17].sh.c, tp[17].t17_d8),
+        EightBitEcho::eval(t, tp[18].sh.a, tp[18].sh.b, tp[18].sh.c, tp[18].base.d),
+        HardLevel::eval(t, tp[19].base.a, tp[19].base.b, tp[19].sh.c, tp[19].sh.d),
+        Tejeez1st::eval(t, tp[20].sh.a, tp[20].sh.b, tp[20].base.c, tp[20].sh.d),
+        Visy1st::eval(t, tp[21].sh.a, tp[21].sh.b, tp[21].sh.c, tp[21].t21_d8),
+        DmmRamp::eval(t, tp[22].sh.a),
+        DmmStaircase::sample(t, tp[23].base),
     ]
 }
 
+pub fn all_samples_with(t: u32, sp: SynthParams) -> u8[N_TRACKS_24] {
+    all_samples_with_tracks(t, TrackParams24:[sp, ...])
+}
+
+pub fn samples_with_tracks<N_TRACKS: u32>(t: u32, tp: TrackParams24) -> u8[N_TRACKS] {
+    array_slice(all_samples_with_tracks(t, tp), u32:0, u8[N_TRACKS]:[u8:0, ...])
+}
+
 pub fn samples_with<N_TRACKS: u32>(t: u32, sp: SynthParams) -> u8[N_TRACKS] {
-    array_slice(all_samples_with(t, sp), u32:0, u8[N_TRACKS]:[u8:0, ...])
+    samples_with_tracks<N_TRACKS>(t, TrackParams24:[sp, ...])
 }
 
 // -----------------------------------------------------------------------------
@@ -1188,4 +1212,19 @@ fn synth_params_8b_u4_shift_clamp_test() {
     assert_eq(out20[19] != out21[19], true);
 }
 
-
+#[test]
+fn default_track_params_24_tracks_parity_test() {
+    // Verify `default_track_params()` matches per-track canonical `DEFAULT_PARAMS_24[i]`
+    // bit-exact across all 24 tracks.
+    let ts = u32[8]:[
+        u32:0, u32:1, u32:255, u32:1024, u32:4096, u32:16384, u32:524288, u32:0xffffffff,
+    ];
+    let tp_def = default_track_params();
+    for (ti, _): (u32, ()) in u32:0..u32:8 {
+        let t = ts[ti];
+        let got = all_samples_with_tracks(t, tp_def);
+        for (i, _): (u32, ()) in u32:0..N_TRACKS_24 {
+            assert_eq(got[i], samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[i])[i]);
+        }(());
+    }(());
+}

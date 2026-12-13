@@ -1,31 +1,45 @@
 # Copyright 2025-2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Formal equivalence verification (LEC & RTL-to-Gate SEC) via Kepler Formal.
+"""Formal equivalence verification (XLS IR, RTL-to-Gate SEC & Post-PnR LEC).
 
-Provides two verification flows backed by ``kepler-formal`` and ``najaeda``:
+End-to-end formal verification chain for GF180MCU mixed-signal tapeouts:
 
-1. **Gate-Level LEC** (:func:`verify_gate_lec`):
-   Proves combinational/sequential-boundary equivalence between a post-synthesis
-   Yosys netlist (``*-yosys-synthesis/<top>.nl.v``) and post-PnR netlists
-   (``final/nl/<top>.nl.v`` and PG-stripped ``final/pnl/<top>.pnl.v``).
-   Handles GF180MCU mixed-signal specifics:
-   - Replaces GF180MCU ``icgtp_{1,2,4}`` Liberty ``statetable`` cells (which Naja
-     otherwise leaves uninitialized) with a SEC-verified 4-gate structural model
-     (``inv_1`` + ``or2_1`` + ``latq_1`` + ``and2_1``).
-   - Strips power/ground pins (``VDD``, ``VSS``, ``VNW``, ``VPW``, ``VPWR``,
-     ``VGND``, ``VDD_BB``) from ``.pnl.v`` netlists.
-   - Removes physical-only cells (``__fill*``, ``__endcap``, ``__antenna``).
-   - Splits top-level ``inout ua`` buses into directional ``ua_in_*`` / ``ua_out_*``
-     scalar ports so analog macro boundary output pins are single-driver.
-   - Auto-discovers and pairs all analog macro instances (``r2r_ladder_*`` and
-     ``sc_adc_ramp_*``) with ``set_as_boundary`` and ``allow_boundary_mismatch=False``.
+```
+DSLX (*.x)
+  --[ir_converter_main + opt_main]--> XLS IR (.ir -> .opt.ir)
+      Checked by XLS `check_ir_equivalence_main` (:func:`verify_xls_ir_equiv`)
+      for combinational functions and bounded (`--activation_count`) leaf procs.
+  --[codegen_main]--> Behavioral Verilog/SystemVerilog (*.v / *.sv)
+      Checked against GF180MCU gates via Kepler Formal (:func:`verify_rtl_sec`):
+      - Unbounded PDR dual-rail SEC directly via Slang->Naja for control/CDC/divider
+        blocks (`clk_div`, `input_sync`) with zero Yosys passes on the RTL side.
+      - Bit-blasted DFF-aligned RTL-to-Gate induction (`dff_aligned=True`) for
+        wider synchronous-reset XLS FSMs (`adc_ramp_8b`, `megabytebeat`),
+        using ``pyosys`` ``read_slang`` + ``proc; memory_map; opt_clean`` (zero
+        ``opt``/``fsm``/``techmap``/``dfflibmap``/``abc`` passes on the reference)
+        to lower exhaustive ``priority_sel_*`` and unpacked register arrays cleanly
+        without regex RTL rewrites before proving 1:1 ``D``/``CLK``/PO/analog-boundary
+        equivalence against GF180MCU gates.
+  --[Yosys synthesis (LibreLane)]--> Post-synthesis netlist (*-yosys-synthesis/<top>.nl.v)
+  --[OpenROAD PnR]--> Post-PnR netlists (final/nl/<top>.nl.v & final/pnl/<top>.pnl.v)
+      Checked by Kepler Formal Gate-Level LEC (:func:`verify_gate_lec`), proving
+      exact equivalence across CTS/resizer/PG/physical-cell transforms with
+      `allow_boundary_mismatch=False` across all analog macros (`r2r_ladder_*`,
+      `sc_adc_ramp_*`) and `min_dffs` non-vacuity floors.
+```
 
-2. **SystemVerilog/Verilog RTL-to-Gate SEC** (:func:`verify_rtl_sec`):
-   Proves sequential equivalence (PDR, dual-rail steady encoding) between RTL
-   source files and a GF180MCU gate-level netlist (optionally synthesized on the
-   fly via ``pyosys``) for control/CDC/divider blocks such as ``clk_div`` and
-   ``input_sync``.
+GF180MCU mixed-signal handling shared across flows:
+- Replaces GF180MCU ``icgtp_{1,2,4}`` Liberty ``statetable`` cells (which Naja
+  otherwise leaves uninitialized) with a SEC-verified 4-gate structural model
+  (``inv_1`` + ``or2_1`` + ``latq_1`` + ``and2_1``).
+- Strips power/ground pins (``VDD``, ``VSS``, ``VNW``, ``VPW``, ``VPWR``,
+  ``VGND``, ``VDD_BB``) from ``.pnl.v`` netlists (both LEC and ``--gate-netlist`` SEC).
+- Removes physical-only cells (``__fill*``, ``__endcap``, ``__antenna``).
+- Splits top-level ``inout ua`` buses into directional ``ua_in_*`` / ``ua_out_*``
+  scalar ports so analog macro boundary output pins are single-driver.
+- Auto-discovers and pairs all analog macro instances (``r2r_ladder_*`` and
+  ``sc_adc_ramp_*``) with ``set_as_boundary`` and ``allow_boundary_mismatch=False``.
 """
 
 from __future__ import annotations
@@ -33,9 +47,12 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -106,7 +123,7 @@ class LecResult:
 
 @dataclass(frozen=True)
 class SecResult:
-    """Result of a Kepler Formal RTL-to-Gate SEC proof."""
+    """Result of a Kepler Formal RTL-to-Gate SEC (or DFF-aligned induction) proof."""
 
     equivalent: bool
     status: str
@@ -114,6 +131,21 @@ class SecResult:
     proven_outputs: int
     total_outputs: int
     bound: int | None
+    elapsed_s: float
+    diagnostics: str = ""
+    dff_count: int = 0
+    boundary_count: int = 0
+    method: str = "sec"
+
+
+@dataclass(frozen=True)
+class IrEquivResult:
+    """Result of an XLS ``check_ir_equivalence_main`` proof between two ``.ir`` files."""
+
+    equivalent: bool
+    status: str
+    top: str
+    activation_count: int | None
     elapsed_s: float
     diagnostics: str = ""
 
@@ -149,7 +181,7 @@ def strip_pg_verilog(text: str, pg_pins: Iterable[str] = PG_PINS) -> str:
 
     def _clean_header(match: re.Match[str]) -> str:
         raw_ports = [p.strip() for p in match.group(2).split(",")]
-        kept = [p for p in raw_ports if p and p not in pin_set]
+        kept = [p for p in raw_ports if p and p.split()[-1] not in pin_set]
         return f"{match.group(1)}({', '.join(kept)});"
 
     text = re.sub(r"(module\s+\w+\s*)\(([^;]*?)\)\s*;", _clean_header, text, count=1, flags=re.S)
@@ -319,13 +351,25 @@ def _split_ua_bus(
 def _find_boundary_instances(
     top: naja.SNLDesign,
     prefixes: Sequence[str],
+    *,
+    leaf_only: bool = False,
 ) -> list[str]:
-    """Return sorted names of top-level instances whose model matches ``prefixes``."""
-    return sorted(
-        inst.getName()
-        for inst in top.getInstances()
-        if any(inst.getModel().getName().startswith(pref) for pref in prefixes)
-    )
+    """Return sorted top-relative paths of instances whose model matches ``prefixes``."""
+    out: list[str] = []
+
+    def _walk(design: naja.SNLDesign, prefix: str) -> None:
+        for inst in design.getInstances():
+            model = inst.getModel()
+            path = f"{prefix}/{inst.getName()}" if prefix else inst.getName()
+            has_children = not model.isPrimitive() and any(True for _ in model.getInstances())
+            if any(model.getName().startswith(pref) for pref in prefixes):
+                if not (leaf_only and has_children):
+                    out.append(path)
+            if has_children:
+                _walk(model, path)
+
+    _walk(top, "")
+    return sorted(out)
 
 
 def _dff_instances(top: naja.SNLDesign) -> list[naja.SNLInstance]:
@@ -467,6 +511,250 @@ def verify_gate_lec(
             universe.destroy()
 
 
+def _run_pyosys_subprocess(passes: Sequence[str]) -> None:
+    """Execute ``pyosys`` passes in a clean subprocess.
+
+    Isolating ``pyosys`` ``read_slang`` in a child process avoids C++ ``libslang`` global
+    symbol collisions with ``najaeda``'s embedded Slang elaborator in the parent process.
+    """
+    script = (
+        "import json, sys\n"
+        "from pyosys import libyosys as ys\n"
+        "d = ys.Design()\n"
+        "for cmd in json.loads(sys.argv[1]):\n"
+        "    ys.run_pass(cmd, d)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, json.dumps(list(passes))],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout)[-2000:]
+        raise RuntimeError(f"pyosys subprocess failed (rc={proc.returncode}):\n{tail}")
+
+
+def elaborate_rtl_with_slang(
+    rtl_files: Sequence[Path],
+    top_module: str,
+    out_v: Path,
+    *,
+    defines: Sequence[str] = (),
+    params: Sequence[tuple[str, str]] = (),
+) -> list[Path]:
+    """Elaborate SystemVerilog/Verilog RTL via ``pyosys`` ``read_slang`` + ``proc; memory_map``.
+
+    Replaces regex-based RTL transforms (XLS ``priority_sel_*`` X-default rewriting and
+    unpacked register-array flattening) with Slang's full AST elaborator and Yosys's
+    semantics-preserving ``memory_map`` pass. Intentionally omits ``opt``, ``fsm``,
+    ``techmap``, ``dfflibmap``, and ``abc`` so the entire synthesis/optimization pipeline
+    remains independently verified against the Slang-elaborated reference.
+
+    Returns the list of staged Verilog files (the elaborated design plus an optional
+    ``-blackboxes`` stub file when blackbox analog macros are present).
+    """
+    def_flags = " ".join(f"-D{d}" for d in defines)
+    param_flags = " ".join(f"-G {k}={v}" for k, v in params)
+    files_arg = " ".join(str(p.resolve()) for p in rtl_files)
+    out_resolved = out_v.resolve()
+    bb_resolved = out_resolved.with_name(f"{out_resolved.stem}.bb.v")
+
+    _run_pyosys_subprocess(
+        [
+            f"read_slang --top {top_module} {def_flags} {param_flags} {files_arg}",
+            "proc; memory_map; opt_clean",
+            f"write_verilog -noattr {out_resolved}",
+            f"write_verilog -noattr -blackboxes {bb_resolved}",
+        ]
+    )
+    staged = [out_resolved]
+    if bb_resolved.is_file() and re.search(r"^\s*module\s+", bb_resolved.read_text(), flags=re.M):
+        staged.insert(0, bb_resolved)
+    return staged
+
+
+def _count_primary_output_bits(top: naja.SNLDesign) -> int:
+    """Count top-level output (and inout) scalar/bus terminal bits."""
+    total = 0
+    for term in top.getTerms():
+        if term.getDirection() == naja.SNLTerm.Direction.Input:
+            continue
+        if isinstance(term, naja.SNLBusTerm):
+            total += len(list(term.getBits()))
+        else:
+            total += 1
+    return total
+
+
+def _canonical_dff_key(q_net: naja.SNLNet) -> tuple[str, int | None]:
+    """Canonicalize a flip-flop Q-net across Slang->Naja RTL and Yosys gate netlists.
+
+    Traces through single-output Naja ``assign`` buffers to detect registers directly
+    aliasing a top-level output port (which Yosys folds onto the output port net) and
+    normalizes Yosys array-element net names (``\\foo[0]`` / ``foo[0]`` -> ``foo__0``).
+    """
+    visited: set[int] = set()
+    queue: list[naja.SNLNet] = [q_net]
+    port_hits: list[tuple[str, int | None]] = []
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in visited:
+            continue
+        visited.add(id(cur))
+        for bterm in cur.getBitTerms():
+            if bterm.getDirection() == naja.SNLTerm.Direction.Output:
+                bit = bterm.getBit() if hasattr(bterm, "getBit") else None
+                port_hits.append((f"PORT_{bterm.getName()}", bit))
+        for iterm in cur.getInstTerms():
+            inst = iterm.getInstance()
+            if (
+                inst.getModel().getName() == "assign"
+                and iterm.getBitTerm().getDirection() == naja.SNLTerm.Direction.Input
+            ):
+                for ot in inst.getInstTerms():
+                    if ot.getBitTerm().getDirection() == naja.SNLTerm.Direction.Output:
+                        nxt = ot.getNet()
+                        if nxt is not None and id(nxt) not in visited:
+                            queue.append(nxt)
+    if port_hits:
+        return min(port_hits, key=lambda item: (item[0], -1 if item[1] is None else item[1]))
+
+    name = q_net.getName()
+    m = re.fullmatch(r"\\?(\w+)\[(\d+)\]", name)
+    if m:
+        name = f"{m.group(1)}__{m.group(2)}"
+    bit = q_net.getBit() if hasattr(q_net, "getBit") else None
+    return (name, bit)
+
+
+def _dff_canonical_name(key: tuple[str, int | None]) -> str:
+    return f"__dff__{key[0]}_{key[1]}" if key[1] is not None else f"__dff__{key[0]}"
+
+
+def _align_rtl_and_gate_dffs(
+    db1: naja.NLDB,
+    top1: naja.SNLDesign,
+    top2: naja.SNLDesign,
+) -> list[str]:
+    """Bit-blast Slang->Naja synchronous ``naja_dff*`` in ``top1`` and pair 1:1 with ``top2`` DFFs.
+
+    Walks both top-level and matching non-primitive child module instances recursively so
+    hierarchical XLS wrapper procs (e.g. ``adc_ramp_8b`` wrapping ``__adc_ramp__AdcRamp__8_1_next``)
+    align cleanly. Only pure synchronous ``naja_dff`` / ``naja_dff__wN`` primitives (sync reset
+    already muxed onto ``D``) are accepted; any ``naja_dffsr``, latch, or ``naja_mem`` raises
+    ``ValueError`` so sequential state is never silently skipped.
+    """
+    prim_lib = naja.NLLibrary.createPrimitives(db1, "rtl_dff_prims")
+    dff1_model = naja.SNLDesign.createPrimitive(prim_lib, "rtl_dff_1b")
+    t_clk = naja.SNLScalarTerm.create(dff1_model, naja.SNLTerm.Direction.Input, "CLK")
+    t_d = naja.SNLScalarTerm.create(dff1_model, naja.SNLTerm.Direction.Input, "D")
+    t_q = naja.SNLScalarTerm.create(dff1_model, naja.SNLTerm.Direction.Output, "Q")
+
+    aligned_models: dict[tuple[int, int], list[str]] = {}
+
+    def _align_design_pair(d1: naja.SNLDesign, d2: naja.SNLDesign) -> list[str]:
+        pair_key = (id(d1), id(d2))
+        if pair_key in aligned_models:
+            return aligned_models[pair_key]
+
+        unsupported = sorted(
+            {
+                inst.getModel().getName()
+                for inst in d1.getInstances()
+                if inst.getModel()
+                .getName()
+                .startswith(("naja_dffsr", "naja_dffr", "naja_dffs", "naja_mem", "naja_latch"))
+            }
+        )
+        if unsupported:
+            raise ValueError(
+                f"DFF-aligned RTL-to-Gate induction requires pure synchronous naja_dff primitives; "
+                f"found unsupported sequential primitives in {d1.getName()!r}: {unsupported} "
+                f"(use PDR SEC instead)"
+            )
+
+        q1_insts: dict[tuple[str, int | None], str] = {}
+        for inst in list(d1.getInstances()):
+            mname = inst.getModel().getName()
+            if mname != "naja_dff" and not mname.startswith("naja_dff__w"):
+                continue
+            c_net = next(t.getNet() for t in inst.getInstTerms() if t.getBitTerm().getName() == "C")
+            d_terms = [t for t in inst.getInstTerms() if t.getBitTerm().getName() == "D"]
+            q_terms = [t for t in inst.getInstTerms() if t.getBitTerm().getName() == "Q"]
+            pairs = [(dt.getNet(), qt.getNet()) for dt, qt in zip(d_terms, q_terms)]
+            inst.destroy()
+            for d_net, q_net in pairs:
+                if q_net is None or d_net is None or c_net is None:
+                    raise ValueError("Unconnected DFF pin encountered in RTL design")
+                key = _canonical_dff_key(q_net)
+                if key in q1_insts:
+                    raise ValueError(f"Duplicate canonical RTL DFF key: {key}")
+                cname = _dff_canonical_name(key)
+                new_inst = naja.SNLInstance.create(d1, dff1_model, cname)
+                new_inst.getInstTerm(t_clk).setNet(c_net)
+                new_inst.getInstTerm(t_d).setNet(d_net)
+                new_inst.getInstTerm(t_q).setNet(q_net)
+                q1_insts[key] = cname
+
+        q2_insts: dict[tuple[str, int | None], str] = {}
+        for inst in _dff_instances(d2):
+            q_net = next(
+                (t.getNet() for t in inst.getInstTerms() if t.getBitTerm().getName() == "Q"),
+                None,
+            )
+            if q_net is None:
+                raise ValueError(f"Unconnected Q pin on gate DFF {inst.getName()!r}")
+            key = _canonical_dff_key(q_net)
+            if key in q2_insts:
+                raise ValueError(f"Duplicate canonical gate DFF key: {key}")
+            cname = _dff_canonical_name(key)
+            inst.setName(cname)
+            q2_insts[key] = cname
+
+        if set(q1_insts) != set(q2_insts):
+            only1 = sorted(set(q1_insts) - set(q2_insts))[:10]
+            only2 = sorted(set(q2_insts) - set(q1_insts))[:10]
+            raise ValueError(
+                f"RTL vs Gate DFF alignment mismatch in {d1.getName()!r} "
+                f"({len(q1_insts)} vs {len(q2_insts)}): rtl-only={only1}, gate-only={only2}"
+            )
+
+        local_names = sorted(q1_insts.values())
+        aligned_models[pair_key] = local_names
+        return local_names
+
+    all_paths: list[str] = []
+
+    def _walk(d1: naja.SNLDesign, d2: naja.SNLDesign, prefix: str) -> None:
+        for cname in _align_design_pair(d1, d2):
+            all_paths.append(f"{prefix}/{cname}" if prefix else cname)
+
+        def _nonleaf_children(design: naja.SNLDesign) -> dict[str, naja.SNLDesign]:
+            out: dict[str, naja.SNLDesign] = {}
+            for inst in design.getInstances():
+                model = inst.getModel()
+                if not model.isPrimitive() and any(True for _ in model.getInstances()):
+                    out[inst.getName()] = model
+            return out
+
+        c1 = _nonleaf_children(d1)
+        c2 = _nonleaf_children(d2)
+        if set(c1) != set(c2):
+            only1 = sorted(set(c1) - set(c2))
+            only2 = sorted(set(c2) - set(c1))
+            raise ValueError(
+                f"Hierarchical child instance mismatch under {prefix or '<top>'}: "
+                f"rtl-only={only1}, gate-only={only2}"
+            )
+        for child_name in sorted(c1):
+            child_prefix = f"{prefix}/{child_name}" if prefix else child_name
+            _walk(c1[child_name], c2[child_name], child_prefix)
+
+    _walk(top1, top2, "")
+    return sorted(all_paths)
+
+
 def synthesize_for_sec(
     rtl_files: Sequence[Path],
     top_module: str,
@@ -474,22 +762,42 @@ def synthesize_for_sec(
     out_nl: Path,
     defines: Sequence[str] = (),
     params: Sequence[tuple[str, str]] = (),
+    *,
+    use_slang: bool = False,
+    flatten: bool = False,
 ) -> Path:
     """Synthesize Verilog/SystemVerilog RTL to GF180MCU gates via ``pyosys`` for SEC."""
-    from pyosys import libyosys as ys
-
-    design = ys.Design()
     def_flags = " ".join(f"-D{d}" for d in defines)
-    for rtl in rtl_files:
-        ys.run_pass(f"read_verilog -sv {def_flags} {rtl.resolve()}", design)
-    for pname, pval in params:
-        ys.run_pass(f"chparam -set {pname} {pval} {top_module}", design)
-    ys.run_pass(f"hierarchy -check -top {top_module}", design)
-    ys.run_pass("proc; opt; fsm; opt; memory; opt; techmap; opt", design)
-    ys.run_pass(f"dfflibmap -liberty {pdk_lib.resolve()}", design)
-    ys.run_pass(f"abc -liberty {pdk_lib.resolve()}", design)
-    ys.run_pass("opt_clean -purge", design)
-    ys.run_pass(f"write_verilog -noattr {out_nl.resolve()}", design)
+    passes: list[str] = []
+    if use_slang:
+        param_flags = " ".join(f"-G {k}={v}" for k, v in params)
+        files_arg = " ".join(str(p.resolve()) for p in rtl_files)
+        passes.append(f"read_slang --top {top_module} {def_flags} {param_flags} {files_arg}")
+    else:
+        for rtl in rtl_files:
+            passes.append(f"read_verilog -sv {def_flags} {rtl.resolve()}")
+        for pname, pval in params:
+            passes.append(f"chparam -set {pname} {pval} {top_module}")
+        passes.append(f"hierarchy -check -top {top_module}")
+        if flatten:
+            passes.append("flatten")
+    passes.extend(
+        [
+            "proc; opt; fsm; opt; memory; opt; techmap; opt",
+            f"dfflibmap -liberty {pdk_lib.resolve()}",
+            f"abc -liberty {pdk_lib.resolve()}",
+            "opt_clean -purge",
+            f"write_verilog -noattr {out_nl.resolve()}",
+        ]
+    )
+    if use_slang:
+        _run_pyosys_subprocess(passes)
+    else:
+        from pyosys import libyosys as ys
+
+        design = ys.Design()
+        for cmd in passes:
+            ys.run_pass(cmd, design)
     return out_nl
 
 
@@ -500,6 +808,7 @@ def verify_rtl_sec(
     *,
     gate_netlist: Path | None = None,
     macro_libs: Sequence[Path] = (),
+    boundary_prefixes: Sequence[str] = DEFAULT_BOUNDARY_PREFIXES,
     defines: Sequence[str] = (),
     params: Sequence[tuple[str, str]] = (),
     reset_ports: Sequence[tuple[str, bool]] = (),
@@ -507,12 +816,35 @@ def verify_rtl_sec(
     max_k: int = 20,
     sec_engine: kf.SecEngine = kf.SecEngine.PDR,
     sec_encoding: kf.SecEncoding = kf.SecEncoding.DUAL_RAIL_STEADY,
+    slang_prep: bool | None = None,
+    dff_aligned: bool = False,
+    strip_pg: bool | None = None,
 ) -> SecResult:
-    """Run Kepler Formal SystemVerilog RTL-to-Gate SEC on ``top_module``."""
+    """Run Kepler Formal SystemVerilog RTL-to-Gate SEC (or DFF-aligned induction) on ``top_module``.
+
+    When ``gate_netlist`` is omitted, gates are synthesized via ``pyosys`` from the original
+    untouched ``rtl_files``. When ``gate_netlist`` is provided (e.g. a LibreLane post-synth
+    ``.nl.v`` or post-PnR ``.pnl.v`` netlist), power/ground pins and physical-only cells are
+    stripped automatically.
+
+    When ``slang_prep=True`` (default when ``dff_aligned=True``; ``False`` for direct PDR SEC),
+    the reference RTL is elaborated through ``pyosys`` ``read_slang`` + ``proc; memory_map;
+    opt_clean`` (omitting ``opt``/``fsm``/``techmap``/``dfflibmap``/``abc``) so exhaustive XLS
+    ``priority_sel_*`` functions and unpacked register arrays lower cleanly without regex RTL
+    rewrites. Direct PDR SEC (``clk_div``, ``input_sync``) loads RTL straight into Slang->Naja
+    with zero Yosys passes on the reference side.
+
+    When ``dff_aligned=True``, Slang->Naja synchronous ``naja_dff*`` primitives are bit-blasted
+    and paired 1:1 with gate-level ``__dff*`` cells by canonical Q-net alongside any passive
+    analog macro boundaries, proving unbounded next-state, clock, boundary, and output
+    equivalence via Kepler Formal's SAT miter (``allow_boundary_mismatch=False``).
+    """
     rtl_paths = [p.resolve() for p in rtl_files]
     pdk_path = pdk_lib.resolve()
     macro_paths = [p.resolve() for p in macro_libs]
     gate_path = gate_netlist.resolve() if gate_netlist is not None else None
+    use_slang_prep = dff_aligned if slang_prep is None else slang_prep
+    has_sv = any(p.suffix == ".sv" for p in rtl_paths)
 
     t0 = time.monotonic()
     with _temp_working_dir() as td:
@@ -524,18 +856,42 @@ def verify_rtl_sec(
                 td / f"{top_module}.nl.v",
                 defines=defines,
                 params=params,
+                use_slang=use_slang_prep and has_sv,
+                flatten=use_slang_prep,
             )
 
-        patched_lib, icg_v = _prepare_liberty_and_icg(pdk_path, gate_path.read_text(), td, "sec")
+        gate_text = gate_path.read_text()
+        should_strip_pg = (
+            strip_pg
+            if strip_pg is not None
+            else (gate_path.name.endswith(".pnl.v") or has_pg_ports(gate_text))
+        )
+        if should_strip_pg:
+            gate_text = strip_pg_verilog(gate_text)
+            staged_gate = td / f"{top_module}_nopg.v"
+            staged_gate.write_text(gate_text)
+            gate_path = staged_gate
+
+        patched_lib, icg_v = _prepare_liberty_and_icg(pdk_path, gate_text, td, "sec")
         lib_list = [str(patched_lib), *[str(p) for p in macro_paths]]
 
-        flist_lines = [f"--top {top_module}"]
-        for d in defines:
-            flist_lines.append(f"-D{d}")
-        for pname, pval in params:
-            flist_lines.append(f"-G{pname}={pval}")
-        for p in rtl_paths:
-            flist_lines.append(f'"{p}"')
+        if use_slang_prep:
+            staged_rtl = elaborate_rtl_with_slang(
+                rtl_paths,
+                top_module,
+                td / f"{top_module}.slang.v",
+                defines=defines,
+                params=params,
+            )
+            flist_lines = [f"--top {top_module}", *(f'"{p}"' for p in staged_rtl)]
+        else:
+            flist_lines = [f"--top {top_module}"]
+            for d in defines:
+                flist_lines.append(f"-D{d}")
+            for pname, pval in params:
+                flist_lines.append(f"-G{pname}={pval}")
+            for p in rtl_paths:
+                flist_lines.append(f'"{p}"')
         flist_path = td / "rtl.f"
         flist_path.write_text("\n".join(flist_lines) + "\n")
 
@@ -556,6 +912,41 @@ def verify_rtl_sec(
                 raise RuntimeError(f"Failed to load gate netlist {gate_path}")
             _remove_physical_cells(top2)
 
+            b1 = _find_boundary_instances(top1, boundary_prefixes, leaf_only=True)
+            b2 = _find_boundary_instances(top2, boundary_prefixes, leaf_only=True)
+            if b1 != b2:
+                only1 = sorted(set(b1) - set(b2))
+                only2 = sorted(set(b2) - set(b1))
+                raise ValueError(f"Passive boundary mismatch: rtl-only={only1}, gate-only={only2}")
+            macro_boundary_pairs = [(name, name) for name in b1]
+
+            if dff_aligned:
+                dff_names = _align_rtl_and_gate_dffs(db1, top1, top2)
+                all_boundaries = macro_boundary_pairs + [(name, name) for name in dff_names]
+                opts = kf.VerificationOptions(
+                    mode=kf.VerificationMode.LEC,
+                    allow_boundary_mismatch=False,
+                    set_as_boundary=all_boundaries,
+                    log_file=str(td / "kepler_rtl_lec.log"),
+                )
+                res = kf.verify_designs(kf.from_najaeda(top1), kf.from_najaeda(top2), options=opts)
+                elapsed = time.monotonic() - t0
+                total_po = _count_primary_output_bits(top1)
+                is_equiv = bool(res.equivalent) and total_po > 0
+                return SecResult(
+                    equivalent=is_equiv,
+                    status=res.status.name,
+                    top_module=top_module,
+                    proven_outputs=total_po if is_equiv else 0,
+                    total_outputs=total_po,
+                    bound=None,
+                    elapsed_s=elapsed,
+                    diagnostics=res.reason or "",
+                    dff_count=len(dff_names),
+                    boundary_count=len(b1),
+                    method="dff-lec",
+                )
+
             opts = kf.VerificationOptions(
                 mode=kf.VerificationMode.SEC,
                 sec_engine=sec_engine,
@@ -563,6 +954,7 @@ def verify_rtl_sec(
                 max_k=max_k,
                 sec_reset_cycles=reset_cycles if reset_ports else None,
                 sec_reset_ports=list(reset_ports),
+                set_as_boundary=macro_boundary_pairs,
                 log_file=str(td / "kepler_sec.log"),
             )
             res = kf.verify_designs(kf.from_najaeda(top1), kf.from_najaeda(top2), options=opts)
@@ -580,9 +972,68 @@ def verify_rtl_sec(
                 bound=res.bound,
                 elapsed_s=elapsed,
                 diagnostics=res.reason or "",
+                dff_count=len(_dff_instances(top2)),
+                boundary_count=len(b1),
+                method="sec",
             )
         finally:
             universe.destroy()
+
+
+def find_xls_binary(name: str, xls_dir: Path | None = None) -> Path:
+    """Locate an XLS binary (e.g. ``check_ir_equivalence_main``) via ``xls_dir``, ``$XLS_DIR``, or ``PATH``."""
+    candidates: list[Path] = []
+    if xls_dir is not None:
+        candidates.append(xls_dir / name)
+    env_xls = os.environ.get("XLS_DIR")
+    if env_xls:
+        candidates.append(Path(env_xls) / name)
+    which = shutil.which(name)
+    if which:
+        candidates.append(Path(which))
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    searched = ", ".join(str(c) for c in candidates) or "(none)"
+    raise FileNotFoundError(f"Could not find XLS binary {name!r}; searched: {searched}")
+
+
+def verify_xls_ir_equiv(
+    ir1: Path,
+    ir2: Path,
+    *,
+    top: str | None = None,
+    activation_count: int | None = None,
+    solver: str = "z3",
+    xls_dir: Path | None = None,
+) -> IrEquivResult:
+    """Prove logical equivalence of two XLS IR files via ``check_ir_equivalence_main``."""
+    checker = find_xls_binary("check_ir_equivalence_main", xls_dir=xls_dir)
+    cmd = [str(checker), f"--solver={solver}"]
+    if top:
+        cmd.append(f"--top={top}")
+    if activation_count is not None:
+        cmd.append(f"--activation_count={activation_count}")
+    cmd.extend([str(ir1.resolve()), str(ir2.resolve())])
+
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    elapsed = time.monotonic() - t0
+    diag = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode == 0:
+        status = "EQUIVALENT"
+    elif proc.returncode == 255:
+        status = "DIFFERENT"
+    else:
+        status = "ERROR"
+    return IrEquivResult(
+        equivalent=proc.returncode == 0,
+        status=status,
+        top=top or "",
+        activation_count=activation_count,
+        elapsed_s=elapsed,
+        diagnostics=diag,
+    )
 
 
 def _parse_bits(spec: str) -> tuple[int, ...]:
@@ -687,13 +1138,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sec.add_argument(
         "--gate-netlist",
         type=Path,
-        help="Pre-synthesized gate netlist (default: synthesize via pyosys)",
+        help="Pre-synthesized/post-PnR gate netlist (.nl.v or .pnl.v; default: synthesize via pyosys)",
     )
     p_sec.add_argument("--pdk-lib", type=Path, help="GF180MCU stdcell Liberty file")
     p_sec.add_argument(
         "--pdk-lib-name",
         default="gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",
         help="GF180MCU Liberty filename if --pdk-lib is omitted",
+    )
+    p_sec.add_argument(
+        "--macro-lib",
+        type=Path,
+        action="append",
+        default=[],
+        help="Analog macro Liberty file (r2r_ladder_* / sc_adc_ramp_*); repeatable",
     )
     p_sec.add_argument(
         "--define", action="append", default=[], help="Verilog preprocessor define; repeatable"
@@ -714,7 +1172,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_sec.add_argument("--reset-cycles", type=int, default=2, help="Reset bootstrap cycles")
     p_sec.add_argument("--max-k", type=int, default=20, help="Maximum PDR/BMC bound")
+    p_sec.add_argument(
+        "--sec-engine",
+        choices=("pdr", "k_induction", "imc"),
+        default="pdr",
+        help="Kepler Formal SEC engine (default: pdr)",
+    )
+    p_sec.add_argument(
+        "--sec-encoding",
+        choices=("dual_rail_steady", "binary"),
+        default="dual_rail_steady",
+        help="Kepler Formal SEC encoding (default: dual_rail_steady)",
+    )
+    p_sec.add_argument(
+        "--dff-aligned",
+        action="store_true",
+        help=(
+            "Use bit-blasted 1:1 DFF-aligned RTL-to-Gate induction for synchronous-reset "
+            "XLS FSMs (e.g. adc_ramp_8b, megabytebeat)"
+        ),
+    )
+    p_sec.add_argument(
+        "--slang-prep",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Elaborate RTL via pyosys read_slang + proc; memory_map; opt_clean "
+            "(default: enabled for --dff-aligned, disabled for direct PDR SEC)"
+        ),
+    )
     p_sec.add_argument("--summary-file", type=Path, help="Optional Markdown summary file")
+
+    p_ir = sub.add_parser(
+        "ir-equiv",
+        help="Prove XLS IR equivalence between two .ir/.opt.ir files via check_ir_equivalence_main.",
+    )
+    p_ir.add_argument("--ref", type=Path, required=True, help="Reference XLS IR file")
+    p_ir.add_argument("--impl", type=Path, required=True, help="Implementation XLS IR file")
+    p_ir.add_argument("--top", help="Top IR function or leaf proc name")
+    p_ir.add_argument(
+        "--activation-count",
+        type=int,
+        help="Bounded proc activation count (required when --top is a proc)",
+    )
+    p_ir.add_argument("--solver", choices=("z3", "bitwuzla"), default="z3", help="SMT solver")
+    p_ir.add_argument("--xls-dir", type=Path, help="Directory containing check_ir_equivalence_main")
+    p_ir.add_argument("--summary-file", type=Path, help="Optional Markdown summary file")
 
     args = parser.parse_args(argv)
 
@@ -791,24 +1294,69 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.top,
             pdk_lib,
             gate_netlist=args.gate_netlist,
+            macro_libs=args.macro_lib,
             defines=args.define,
             params=args.param,
             reset_ports=args.reset,
             reset_cycles=args.reset_cycles,
             max_k=args.max_k,
+            sec_engine=kf.SecEngine(args.sec_engine),
+            sec_encoding=kf.SecEncoding(args.sec_encoding),
+            slang_prep=args.slang_prep,
+            dff_aligned=args.dff_aligned,
         )
         param_desc = f"({', '.join(f'{k}={v}' for k, v in args.param)})" if args.param else ""
         badge = "PASS (`EQUIVALENT`)" if res.equivalent else f"FAIL (`{res.status}`)"
-        print(
-            f"[SEC] {res.top_module}{param_desc}: {res.status} "
-            f"({res.proven_outputs}/{res.total_outputs} outputs, k={res.bound}, {res.elapsed_s:.2f}s)"
-        )
+        if res.method == "dff-lec":
+            detail = (
+                f"{res.proven_outputs}/{res.total_outputs} outputs, "
+                f"dffs={res.dff_count}, boundaries={res.boundary_count}, {res.elapsed_s:.2f}s"
+            )
+            summary_detail = (
+                f"{res.proven_outputs}/{res.total_outputs} outputs, "
+                f"{res.dff_count} DFFs, {res.boundary_count} boundaries proved "
+                f"(DFF-aligned induction, {res.elapsed_s:.2f}s)"
+            )
+        else:
+            detail = (
+                f"{res.proven_outputs}/{res.total_outputs} outputs, "
+                f"k={res.bound}, {res.elapsed_s:.2f}s"
+            )
+            summary_detail = (
+                f"{res.proven_outputs}/{res.total_outputs} outputs proved "
+                f"(PDR k={res.bound}, {res.elapsed_s:.2f}s)"
+            )
+        print(f"[SEC] {res.top_module}{param_desc}: {res.status} ({detail})")
+        if not res.equivalent and res.diagnostics:
+            print(res.diagnostics)
         _append_summary(
             args.summary_file,
             [
                 f"- **Kepler Formal RTL-to-Gate SEC (`{res.top_module}{param_desc}`)**: "
-                f"{badge} — {res.proven_outputs}/{res.total_outputs} outputs proved "
-                f"(PDR k={res.bound}, {res.elapsed_s:.2f}s)",
+                f"{badge} — {summary_detail}",
+            ],
+        )
+        return 0 if res.equivalent else 1
+
+    if args.cmd == "ir-equiv":
+        res = verify_xls_ir_equiv(
+            args.ref,
+            args.impl,
+            top=args.top,
+            activation_count=args.activation_count,
+            solver=args.solver,
+            xls_dir=args.xls_dir,
+        )
+        badge = "PASS (`EQUIVALENT`)" if res.equivalent else f"FAIL (`{res.status}`)"
+        act = f", activations={res.activation_count}" if res.activation_count is not None else ""
+        top_desc = f" ({res.top})" if res.top else ""
+        print(f"[IR-EQUIV]{top_desc}: {res.status} ({res.elapsed_s:.2f}s{act})")
+        if not res.equivalent and res.diagnostics:
+            print(res.diagnostics)
+        _append_summary(
+            args.summary_file,
+            [
+                f"- **XLS IR Equivalence{top_desc}**: {badge} ({res.elapsed_s:.2f}s{act})",
             ],
         )
         return 0 if res.equivalent else 1

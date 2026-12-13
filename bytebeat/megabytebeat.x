@@ -3,18 +3,17 @@
 
 // Target-Agnostic Mixed-Signal Multi-Track Bytebeat Synthesizer Core.
 //
-// Provides clean, composable XLS procs with zero target-specific modes or dead channels:
-//   - `MegaBytebeatSynth<N_TRACKS>`: pure transport (`t: u32`) + multi-track bytebeat synthesizer
-//     (`bytebeat::samples_with<N_TRACKS>`) emitting `SynthFrame<N_TRACKS> { sample_tick, pcm }` so
-//     targets can mux pre-latch paths (e.g. frame-synchronous loopback) into one shared `pcm` bank.
-//   - `MegaBytebeatCore<N_TRACKS>`: transport + multi-track synthesizer + registered `pcm` frame
-//     output (`pcm: u8[N_TRACKS]`).
-//   - `MegaBytebeat<N_TRACKS>`: direct 1:1 child-proc composition (`AdcRamp4b` ->
-//     `DirectParamStage` -> `MegaBytebeatState<N_TRACKS>` -> `N_TRACKS` R-2R DACs)
-//     connected via zero-depth cut-through channels (`chan<T, u32:0>` / `xls_fifo_wrapper`).
+// Provides clean, composable XLS building blocks with zero target-specific modes or dead channels:
+//   - `MegaBytebeatState<N_TRACKS, GRAIN_CTRL>`: 8.000 kHz (`/4`) sample strobe (`sample_cnt: u2`,
+//     firing on ticks 3, 7, 11, ...) + transport phase (`t: u32`, optional variable-grain
+//     `grain_off`/`grain_sel`) + multi-track bytebeat formula evaluation + registered `pcm` frame
+//     (`pcm: u8[N_TRACKS]`).
+//   - `MegaBytebeat<N_TRACKS>`: direct 1:1 synthesizer proc combining
+//     `adc_ramp::AdcState<u32:4, false>`, `MegaBytebeatState<N_TRACKS, false>`, and `N_TRACKS`
+//     R-2R DACs in a single 1-stage proc with zero internal FIFO wrappers.
 //
-// Target specializations compose `adc_ramp::AdcRamp4b` and `MegaBytebeatCore`/`MegaBytebeatSynth`
-// with their own front-end parameter adapters and back-end DAC/output mux procs:
+// Target specializations compose `adc_ramp::AdcState<u32:4, HYSTERESIS>` and
+// `MegaBytebeatState` with their own parameter adapters and DAC/output muxes:
 //   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): 5 tracks, 2 muxed DACs, `uo_s`/`uio_s`, Modes 5..7.
 //   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): 24 tracks, 8 DACs, `Side`, `AdcMode`.
 
@@ -75,19 +74,6 @@ pub fn update_grain_sel(sel: u3, cmd: GrainCmd) -> u3 {
         GrainCmd::DOWN => if sel > u3:0 { sel - u3:1 } else { u3:0 },
         GrainCmd::RESET => GRAIN_SEL_DEFAULT,
     }
-}
-
-// Per-tick input bundle to `MegaBytebeatSynth` / `MegaBytebeatCore`.
-pub struct SynthTick {
-    sample_tick: bool,
-    params: bytebeat::SynthParams,
-    grain_cmd: GrainCmd,
-}
-
-// Per-tick synthesizer output emitted by `MegaBytebeatSynth<N_TRACKS, GRAIN_CTRL>` before frame latching.
-pub struct SynthFrame<N_TRACKS: u32> {
-    sample_tick: bool,
-    pcm: u8[N_TRACKS],
 }
 
 // Evaluate `N_TRACKS` canonical 4-bit bytebeat formulas at phase `t` and packed knobs `packed_params`.
@@ -159,9 +145,11 @@ pub fn advance_grain(
     }
 }
 
-// Target-agnostic bytebeat synthesizer state (phase counter `t`, optional variable-grain state
-// dead-state eliminated to 0 FFs when `!GRAIN_CTRL`, and registered `pcm` frame).
+// Target-agnostic bytebeat synthesizer state (free-running `/4` 8 kHz audio strobe, transport
+// phase `t`, optional variable-grain state dead-state eliminated to 0 FFs when `!GRAIN_CTRL`,
+// and registered `pcm` frame).
 pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool> {
+    sample_cnt: u2,
     t: u32,
     grain_off: u11,
     grain_sel: u3,
@@ -171,6 +159,7 @@ pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool> {
 impl MegaBytebeatState {
     pub fn new() -> Self {
         MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+            sample_cnt: u2:0,
             t: u32:0,
             grain_off: u11:0,
             grain_sel: GRAIN_SEL_DEFAULT,
@@ -178,32 +167,35 @@ impl MegaBytebeatState {
         }
     }
 
-    pub fn step(
+    pub fn step_with_override(
         self,
-        st: SynthTick,
+        tp: bytebeat::TrackParams24,
         step_rising: bool,
         step_mode: bool,
         t_rst: bool,
+        grain_cmd: GrainCmd,
+        override_en: bool,
+        override_pcm: u8[N_TRACKS],
     ) -> (Self, u8[N_TRACKS]) {
+        let sample_tick = self.sample_cnt == u2:3;
         let t_eff = const if GRAIN_CTRL { self.t + (self.grain_off as u32) } else { self.t };
-        let next_pcm = if st.sample_tick {
-            bytebeat::samples_with<N_TRACKS>(t_eff, st.params)
-        } else {
-            self.pcm
-        };
+        let synth_pcm = bytebeat::samples_with_tracks<N_TRACKS>(t_eff, tp);
+        let frame_pcm = if override_en { override_pcm } else { synth_pcm };
+        let next_pcm = if sample_tick { frame_pcm } else { self.pcm };
         let (next_t, next_grain_off, next_grain_sel) = const if GRAIN_CTRL {
             advance_grain(
-                self.t, self.grain_off, self.grain_sel, st.sample_tick, step_rising, step_mode,
-                t_rst, st.grain_cmd)
+                self.t, self.grain_off, self.grain_sel, sample_tick, step_rising, step_mode, t_rst,
+                grain_cmd)
         } else {
             (
-                advance_t(self.t, st.sample_tick, step_rising, step_mode, t_rst),
+                advance_t(self.t, sample_tick, step_rising, step_mode, t_rst),
                 u11:0,
                 GRAIN_SEL_DEFAULT,
             )
         };
         (
             MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
+                sample_cnt: self.sample_cnt + u2:1,
                 t: next_t,
                 grain_off: next_grain_off,
                 grain_sel: next_grain_sel,
@@ -212,171 +204,32 @@ impl MegaBytebeatState {
             self.pcm,
         )
     }
-}
 
-// Target-agnostic multi-track bytebeat synthesizer engine (transport phase `t: u32` +
-// optional variable-grain state + `N_TRACKS` pure formulas). Emits `SynthFrame<N_TRACKS>` before
-// frame latching so targets can mux pre-latch paths (e.g. ISHI-KAI frame-synchronous loopback)
-// into one shared `pcm` bank.
-pub proc MegaBytebeatSynth<N_TRACKS: u32, GRAIN_CTRL: bool> {
-    synth_tick_r: chan<SynthTick> in,
-    step_r: chan<bool> in,
-    step_mode_r: chan<bool> in,
-    t_rst_r: chan<bool> in,
-    frame_s: chan<SynthFrame<N_TRACKS>> out,
-    t: u32,
-    grain_off: u11,
-    grain_sel: u3,
-}
-
-impl MegaBytebeatSynth {
-    pub fn new(
-        synth_tick_r: chan<SynthTick> in,
-        step_r: chan<bool> in,
-        step_mode_r: chan<bool> in,
-        t_rst_r: chan<bool> in,
-        frame_s: chan<SynthFrame<N_TRACKS>> out,
-    ) -> Self {
-        Self {
-            synth_tick_r,
-            step_r,
-            step_mode_r,
-            t_rst_r,
-            frame_s,
-            t: u32:0,
-            grain_off: u11:0,
-            grain_sel: GRAIN_SEL_DEFAULT,
-        }
-    }
-
-    fn next(self) {
-        let t = read(self.t);
-        let grain_off = read(self.grain_off);
-        let grain_sel = read(self.grain_sel);
-
-        let (tok_st, st) = recv(join(), self.synth_tick_r);
-        let (tok_s, step_rising) = recv(join(), self.step_r);
-        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
-        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
-        let tok = join(tok_st, tok_s, tok_m, tok_r);
-
-        let t_eff = const if GRAIN_CTRL { t + (grain_off as u32) } else { t };
-        let pcm = bytebeat::samples_with<N_TRACKS>(t_eff, st.params);
-        let (next_t, next_grain_off, next_grain_sel) = const if GRAIN_CTRL {
-            advance_grain(
-                t, grain_off, grain_sel, st.sample_tick, step_rising, step_mode, t_rst,
-                st.grain_cmd)
-        } else {
-            (advance_t(t, st.sample_tick, step_rising, step_mode, t_rst), u11:0, GRAIN_SEL_DEFAULT)
-        };
-
-        send(tok, self.frame_s, SynthFrame<N_TRACKS> { sample_tick: st.sample_tick, pcm });
-        write(self.t, next_t);
-        write(self.grain_off, next_grain_off);
-        write(self.grain_sel, next_grain_sel);
+    pub fn step(
+        self,
+        tp: bytebeat::TrackParams24,
+        step_rising: bool,
+        step_mode: bool,
+        t_rst: bool,
+        grain_cmd: GrainCmd,
+    ) -> (Self, u8[N_TRACKS]) {
+        self.step_with_override(
+            tp, step_rising, step_mode, t_rst, grain_cmd, false, u8[N_TRACKS]:[u8:0, ...])
     }
 }
 
-// Target-agnostic multi-track bytebeat core proc (transport + formula engine + PCM register).
-pub proc MegaBytebeatCore<N_TRACKS: u32, GRAIN_CTRL: bool> {
-    synth_tick_r: chan<SynthTick> in,
-    step_r: chan<bool> in,
-    step_mode_r: chan<bool> in,
-    t_rst_r: chan<bool> in,
-    pcm_s: chan<u8[N_TRACKS]> out,
-    t: u32,
-    grain_off: u11,
-    grain_sel: u3,
-    pcm: u8[N_TRACKS],
-}
-
-impl MegaBytebeatCore {
-    pub fn new(
-        synth_tick_r: chan<SynthTick> in,
-        step_r: chan<bool> in,
-        step_mode_r: chan<bool> in,
-        t_rst_r: chan<bool> in,
-        pcm_s: chan<u8[N_TRACKS]> out,
-    ) -> Self {
-        let init = MegaBytebeatState<N_TRACKS, GRAIN_CTRL>::new();
-        Self {
-            synth_tick_r,
-            step_r,
-            step_mode_r,
-            t_rst_r,
-            pcm_s,
-            t: init.t,
-            grain_off: init.grain_off,
-            grain_sel: init.grain_sel,
-            pcm: init.pcm,
-        }
-    }
-
-    fn next(self) {
-        let state = MegaBytebeatState<N_TRACKS, GRAIN_CTRL> {
-            t: read(self.t),
-            grain_off: read(self.grain_off),
-            grain_sel: read(self.grain_sel),
-            pcm: read(self.pcm),
-        };
-
-        let (tok_st, st) = recv(join(), self.synth_tick_r);
-        let (tok_s, step_rising) = recv(join(), self.step_r);
-        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
-        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
-        let tok = join(tok_st, tok_s, tok_m, tok_r);
-
-        let (next_state, pcm_out) = state.step(st, step_rising, step_mode, t_rst);
-
-        send(tok, self.pcm_s, pcm_out);
-        write(self.t, next_state.t);
-        write(self.grain_off, next_state.grain_off);
-        write(self.grain_sel, next_state.grain_sel);
-        write(self.pcm, next_state.pcm);
-    }
-}
-
-// Stateless 0-FF adapter forwarding 4-bit ADC ticks to `MegaBytebeatCore` and downstream DAC gating.
-proc DirectParamStage {
-    adc_tick_r: chan<adc_ramp::Adc4bTick> in,
-    synth_tick_s: chan<SynthTick> out,
-    en_s: chan<bool> out,
-}
-
-impl DirectParamStage {
-    fn new(
-        adc_tick_r: chan<adc_ramp::Adc4bTick> in,
-        synth_tick_s: chan<SynthTick> out,
-        en_s: chan<bool> out,
-    ) -> Self {
-        Self { adc_tick_r, synth_tick_s, en_s }
-    }
-
-    fn next(self) {
-        let (tok, tick) = recv(join(), self.adc_tick_r);
-        let st = SynthTick {
-            sample_tick: tick.sample_tick,
-            params: bytebeat::SynthParams::from_4b(tick.params),
-            grain_cmd: GrainCmd::HOLD,
-        };
-        send(tok, self.synth_tick_s, st);
-        send(tok, self.en_s, tick.en);
-    }
-}
-
-// Target-agnostic direct 1:1 synthesizer composing `adc_ramp::AdcRamp4b<false>`, `DirectParamStage`,
-// `MegaBytebeatState<N_TRACKS, false>`, and `N_TRACKS` R-2R DACs over zero-depth cut-through internal
-// channels (`chan<..., u32:0>`).
+// Target-agnostic direct 1:1 synthesizer composing `adc_ramp::AdcState<u32:4, false>`,
+// `MegaBytebeatState<N_TRACKS, false>`, and `N_TRACKS` R-2R DACs in a single 1-stage proc.
 pub proc MegaBytebeat<N_TRACKS: u32> {
-    synth_tick_r: chan<SynthTick> in,
     en_r: chan<bool> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
     t_rst_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
     pcm_s: chan<u8[N_TRACKS]> out,
     dac_s: chan<u1[N_TRACKS]> out,
-    t: u32,
-    pcm: u8[N_TRACKS],
+    adc: adc_ramp::AdcState<u32:4, false>,
+    state: MegaBytebeatState<N_TRACKS, false>,
 }
 
 impl MegaBytebeat {
@@ -389,49 +242,41 @@ impl MegaBytebeat {
         pcm_s: chan<u8[N_TRACKS]> out,
         dac_s: chan<u1[N_TRACKS]> out,
     ) -> Self {
-        let (adc_tick_s, adc_tick_r) = chan<adc_ramp::Adc4bTick, u32:0>("adc_tick");
-        let (synth_tick_s, synth_tick_r) = chan<SynthTick, u32:0>("synth_tick");
-        let (en_out_s, en_out_r) = chan<bool, u32:0>("en_out");
-
-        adc_ramp::AdcRamp4b<false>::new(en_r, adc_in_r, adc_tick_s).spawn();
-        DirectParamStage::new(adc_tick_r, synth_tick_s, en_out_s).spawn();
-
-        let init = MegaBytebeatState<N_TRACKS, false>::new();
         Self {
-            synth_tick_r,
-            en_r: en_out_r,
+            en_r,
             step_r,
             step_mode_r,
             t_rst_r,
+            adc_in_r,
             pcm_s,
             dac_s,
-            t: init.t,
-            pcm: init.pcm,
+            adc: adc_ramp::AdcState<u32:4, false>::new(),
+            state: MegaBytebeatState<N_TRACKS, false>::new(),
         }
     }
 
     fn next(self) {
-        let state = MegaBytebeatState<N_TRACKS, false> {
-            t: read(self.t),
-            grain_off: u11:0,
-            grain_sel: GRAIN_SEL_DEFAULT,
-            pcm: read(self.pcm),
-        };
+        let adc = read(self.adc);
+        let state = read(self.state);
 
-        let (tok_st, st) = recv(join(), self.synth_tick_r);
         let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
         let (tok_s, step_rising) = recv(join(), self.step_r);
         let (tok_m, step_mode) = recv(join(), self.step_mode_r);
         let (tok_r, t_rst) = recv(join(), self.t_rst_r);
-        let tok = join(tok_st, tok_e, tok_s, tok_m, tok_r);
+        let tok = join(tok_e, tok_a, tok_s, tok_m, tok_r);
 
-        let (next_state, pcm_out) = state.step(st, step_rising, step_mode, t_rst);
+        let (next_adc, _, _, _) = adc.step(en, adc_in);
+        let adc_params = adc.packed_committed();
+
+        let (next_state, pcm_out) = state.step(
+            bytebeat::broadcast_4b(adc_params), step_rising, step_mode, t_rst, GrainCmd::HOLD);
         let dacs = dac::r2r_dac_bank<N_TRACKS>(en, pcm_out);
 
         send(tok, self.pcm_s, pcm_out);
         send(tok, self.dac_s, dacs);
-        write(self.t, next_state.t);
-        write(self.pcm, next_state.pcm);
+        write(self.adc, next_adc);
+        write(self.state, next_state);
     }
 }
 
@@ -503,96 +348,25 @@ fn megabytebeat_samples_test() {
 }
 
 #[test]
-proc MegaBytebeatSynthTest {
-    terminator: chan<bool> out,
-    synth_tick_s: chan<SynthTick> out,
-    step_s: chan<bool> out,
-    step_mode_s: chan<bool> out,
-    t_rst_s: chan<bool> out,
-    frame_r: chan<SynthFrame<5>> in,
-}
-
-impl MegaBytebeatSynthTest {
-    fn new(terminator: chan<bool> out) -> Self {
-        let (synth_tick_s, synth_tick_r) = chan<SynthTick>("synth_tick");
-        let (step_s, step_r) = chan<bool>("step");
-        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
-        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
-        let (frame_s, frame_r) = chan<SynthFrame<5>>("frame");
-        MegaBytebeatSynth<u32:5, false>::new(synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s)
-            .spawn();
-        Self { terminator, synth_tick_s, step_s, step_mode_s, t_rst_s, frame_r }
-    }
-
-    fn next(self) {
-        let sp = bytebeat::SynthParams::from_4b(u16:0x0a2a);
-        let tok = for (i, tok): (u32, token) in u32:0..u32:12 {
+fn megabytebeat_state_sample_tick_cadence_and_registered_pcm_test() {
+    let tp = bytebeat::broadcast_4b(u16:0x0a2a);
+    // Step 5 frames (t = 0..4) with internal /4 sample_tick; verify registered 1-frame pcm lag.
+    let (st, held) =
+        for (i, (st, held)): (u32, (MegaBytebeatState<5, false>, u8[5])) in u32:0..u32:20 {
             let sample_tick = (i % u32:4) == u32:3;
-            let tok = send(
-                tok, self.synth_tick_s,
-                SynthTick { sample_tick, params: sp, grain_cmd: GrainCmd::HOLD });
-            let tok = send(tok, self.step_s, false);
-            let tok = send(tok, self.step_mode_s, false);
-            let tok = send(tok, self.t_rst_s, false);
-            let (tok, got) = recv(tok, self.frame_r);
-            assert_eq(got.sample_tick, sample_tick);
-            assert_eq(got.pcm, samples<u32:5>(i / u32:4, u16:0x0a2a));
-            tok
-        }(join());
-        send(tok, self.terminator, true);
-    }
-}
-
-#[test]
-proc MegaBytebeatCoreTest {
-    terminator: chan<bool> out,
-    synth_tick_s: chan<SynthTick> out,
-    step_s: chan<bool> out,
-    step_mode_s: chan<bool> out,
-    t_rst_s: chan<bool> out,
-    pcm_r: chan<u8[5]> in,
-}
-
-impl MegaBytebeatCoreTest {
-    fn new(terminator: chan<bool> out) -> Self {
-        let (synth_tick_s, synth_tick_r) = chan<SynthTick>("synth_tick");
-        let (step_s, step_r) = chan<bool>("step");
-        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
-        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
-        let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
-        MegaBytebeatCore<u32:5, false>::new(synth_tick_r, step_r, step_mode_r, t_rst_r, pcm_s)
-            .spawn();
-        Self { terminator, synth_tick_s, step_s, step_mode_s, t_rst_s, pcm_r }
-    }
-
-    fn next(self) {
-        let sp = bytebeat::SynthParams::from_4b(u16:0x0a2a);
-        // Step 5 frames (t = 0..4) with 1 sample_tick per 4 cycles; verify registered pcm lag.
-        let (tok, held) = for (i, (tok, held)): (u32, (token, u8[5])) in u32:0..u32:20 {
-            let sample_tick = (i % u32:4) == u32:3;
-            let tok = send(
-                tok, self.synth_tick_s,
-                SynthTick { sample_tick, params: sp, grain_cmd: GrainCmd::HOLD });
-            let tok = send(tok, self.step_s, false);
-            let tok = send(tok, self.step_mode_s, false);
-            let tok = send(tok, self.t_rst_s, false);
-            let (tok, got) = recv(tok, self.pcm_r);
+            let (next_st, got) = st.step(tp, false, false, false, GrainCmd::HOLD);
             assert_eq(got, held);
             let next_held = if sample_tick { samples<u32:5>(i / u32:4, u16:0x0a2a) } else { held };
-            (tok, next_held)
-        }((join(), u8[5]:[0, ...]));
-
-        let tok = send(
-            tok, self.synth_tick_s,
-            SynthTick { sample_tick: false, params: sp, grain_cmd: GrainCmd::HOLD });
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, false);
-        let tok = send(tok, self.t_rst_s, false);
-        let (tok, got_last) = recv(tok, self.pcm_r);
-        assert_eq(got_last, held);
-        assert_eq(got_last, samples<u32:5>(u32:4, u16:0x0a2a));
-        send(tok, self.terminator, true);
-    }
+            (next_st, next_held)
+        }((MegaBytebeatState<5, false>::new(), u8[5]:[0, ...]));
+    assert_eq(st.sample_cnt, u2:0);
+    assert_eq(st.t, u32:5);
+    assert_eq(st.pcm, samples<u32:5>(u32:4, u16:0x0a2a));
+    // Soft t_rst clears `t` without disturbing free-running `/4` sample_cnt phase; output is still held.
+    let (st_rst, got_rst) = st.step(tp, false, false, true, GrainCmd::HOLD);
+    assert_eq(got_rst, held);
+    assert_eq(st_rst.sample_cnt, u2:1);
+    assert_eq(st_rst.t, u32:0);
 }
 
 #[test]
@@ -791,73 +565,31 @@ fn advance_grain_trst_preserves_sel_test() {
 }
 
 #[test]
-proc MegaBytebeatSynthGrainCtrlTest {
-    terminator: chan<bool> out,
-    synth_tick_s: chan<SynthTick> out,
-    step_s: chan<bool> out,
-    step_mode_s: chan<bool> out,
-    t_rst_s: chan<bool> out,
-    frame_r: chan<SynthFrame<5>> in,
+fn megabytebeat_state_grain_ctrl_test() {
+    let tp = bytebeat::broadcast_4b(u16:0x0a2a);
+    // 3x DOWN (3 -> 0 -> len=64), then 2x step_rising (+64, +64 -> base=128), then RESET + step (+256 -> 384).
+    // Ticks 0..2: sample_cnt = 0,1,2 -> grain_sel becomes 0 (len=64), base=0.
+    let st = for (_, st): (u32, MegaBytebeatState<5, true>) in u32:0..u32:3 {
+        let (next_st, _) = st.step(tp, false, true, false, GrainCmd::DOWN);
+        next_st
+    }(MegaBytebeatState<5, true>::new());
+    // Tick 3 (sample_cnt=3): step_rising -> base=64, latches pcm at t=0.
+    let (st, _) = st.step(tp, true, true, false, GrainCmd::HOLD);
+    assert_eq(st.t, u32:64);
+    // Tick 4 (sample_cnt=0): step_rising -> base=128.
+    let (st, _) = st.step(tp, true, true, false, GrainCmd::HOLD);
+    assert_eq(st.t, u32:128);
+    // Ticks 5..7: sample_cnt=1,2,3 -> tick 7 latches pcm at t=128 and RESET+step advances base -> 384.
+    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, true, true, false, GrainCmd::RESET);
+    assert_eq(st.t, u32:384);
+    assert_eq(st.pcm, samples<u32:5>(u32:128, u16:0x0a2a));
+    // Observe registered pcm for t=128 on tick 8, then advance to tick 11 to latch t=384.
+    let (st, got128) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    assert_eq(got128, samples<u32:5>(u32:128, u16:0x0a2a));
+    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    assert_eq(st.pcm, samples<u32:5>(u32:384, u16:0x0a2a));
 }
-
-impl MegaBytebeatSynthGrainCtrlTest {
-    fn new(terminator: chan<bool> out) -> Self {
-        let (synth_tick_s, synth_tick_r) = chan<SynthTick>("synth_tick");
-        let (step_s, step_r) = chan<bool>("step");
-        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
-        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
-        let (frame_s, frame_r) = chan<SynthFrame<5>>("frame");
-        MegaBytebeatSynth<u32:5, true>::new(synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s)
-            .spawn();
-        Self { terminator, synth_tick_s, step_s, step_mode_s, t_rst_s, frame_r }
-    }
-
-    fn next(self) {
-        let sp = bytebeat::SynthParams::from_4b(u16:0x0a2a);
-        // 3x DOWN (3 -> 0 -> len=64), then 2x step_rising (+64, +64 -> base=128), then RESET + step (+256 -> 384).
-        let tok = for (_, tok): (u32, token) in u32:0..u32:3 {
-            let tok = send(
-                tok, self.synth_tick_s,
-                SynthTick { sample_tick: false, params: sp, grain_cmd: GrainCmd::DOWN });
-            let tok = send(tok, self.step_s, false);
-            let tok = send(tok, self.step_mode_s, true);
-            let tok = send(tok, self.t_rst_s, false);
-            let (tok, _) = recv(tok, self.frame_r);
-            tok
-        }(join());
-
-        let tok = for (_, tok): (u32, token) in u32:0..u32:2 {
-            let tok = send(
-                tok, self.synth_tick_s,
-                SynthTick { sample_tick: false, params: sp, grain_cmd: GrainCmd::HOLD });
-            let tok = send(tok, self.step_s, true);
-            let tok = send(tok, self.step_mode_s, true);
-            let tok = send(tok, self.t_rst_s, false);
-            let (tok, _) = recv(tok, self.frame_r);
-            tok
-        }(tok);
-
-        // Observe t_eff == 128 and issue RESET + step_rising -> base = 128 + 256 = 384.
-        let tok = send(
-            tok, self.synth_tick_s,
-            SynthTick { sample_tick: true, params: sp, grain_cmd: GrainCmd::RESET });
-        let tok = send(tok, self.step_s, true);
-        let tok = send(tok, self.step_mode_s, true);
-        let tok = send(tok, self.t_rst_s, false);
-        let (tok, got128) = recv(tok, self.frame_r);
-        assert_eq(got128.pcm, samples<u32:5>(u32:128, u16:0x0a2a));
-
-        // Observe t_eff == 384.
-        let tok = send(
-            tok, self.synth_tick_s,
-            SynthTick { sample_tick: false, params: sp, grain_cmd: GrainCmd::HOLD });
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, true);
-        let tok = send(tok, self.t_rst_s, false);
-        let (tok, got384) = recv(tok, self.frame_r);
-        assert_eq(got384.pcm, samples<u32:5>(u32:384, u16:0x0a2a));
-
-        send(tok, self.terminator, true);
-    }
-}
-

@@ -207,3 +207,123 @@ try:
     log("IR-JIT WAV parity PASSED.")
 finally:
     shutil.rmtree(Path("gen/output/dslx"), ignore_errors=True)
+
+
+def _find_leaf_proc(ir_text: str, prefix: str) -> str:
+    matches = re.findall(
+        rf"^(?:top\s+)?proc\s+({re.escape(prefix)}\w+)\s*[<(]", ir_text, flags=re.M
+    )
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected 1 IR proc matching {prefix!r}, found: {matches}")
+    return matches[0]
+
+
+phase("Deterministic Formal Equivalence (XLS IR & Kepler Formal SEC)")
+with tempfile.TemporaryDirectory(prefix="xls_formal_") as ftmp:
+    froot = Path(ftmp)
+    old_f = froot / "old"
+    new_f = froot / "new"
+    old_f.mkdir()
+    new_f.mkdir()
+    clk_target = next(t for t in TARGETS if t[0] == "ClkDiv250")
+    adc_target = next(t for t in TARGETS if t[0] == "AdcRamp8b")
+    tt_target = next(t for t in TARGETS if t[0] == "TT")
+    await asyncio.gather(
+        _compile_one(old_dir, clk_target, old_f),
+        _compile_one(new_dir, clk_target, new_f),
+        _compile_one(new_dir, adc_target, new_f),
+        _compile_one(new_dir, tt_target, new_f),
+    )
+    clk_proc = _find_leaf_proc(
+        (new_f / "ClkDiv250.opt.ir").read_text(encoding="utf-8"), "__clk_div__"
+    )
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "ir-equiv",
+            "--ref",
+            str(old_f / "ClkDiv250.opt.ir"),
+            "--impl",
+            str(new_f / "ClkDiv250.opt.ir"),
+            "--top",
+            clk_proc,
+            "--activation-count",
+            "5",
+            "--xls-dir",
+            str(new_dir),
+        ],
+        env=env,
+        check=True,
+    )
+    log(f"XLS IR equivalence PASSED: {clk_proc} old.opt.ir <-> new.opt.ir")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "sec",
+            "--top",
+            "dut",
+            "--rtl",
+            str(new_f / "ClkDiv250.v"),
+            "--reset",
+            "reset:high",
+        ],
+        env=env,
+        check=True,
+    )
+    log("Kepler Formal SEC PASSED: ClkDiv250")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "sec",
+            "--top",
+            "dut",
+            "--rtl",
+            "adc/sc_adc_ramp_1ch_8b.v",
+            "--rtl",
+            str(new_f / "AdcRamp8b.v"),
+            "--define",
+            "SIM",
+            "--dff-aligned",
+        ],
+        env=env,
+        check=True,
+    )
+    log("Kepler Formal DFF-aligned SEC PASSED: AdcRamp8b")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "sec",
+            "--top",
+            "dut",
+            "--rtl",
+            "adc/sc_adc_ramp_1ch_4b.v",
+            "--rtl",
+            "dac/r2r_ladder_8bit.v",
+            "--rtl",
+            "dac/sc_r2r_dac_8bit.v",
+            "--rtl",
+            str(new_f / "TT.v"),
+            "--define",
+            "SIM",
+            "--dff-aligned",
+        ],
+        env=env,
+        check=True,
+    )
+    log("Kepler Formal DFF-aligned SEC PASSED: MegaBytebeatTT")

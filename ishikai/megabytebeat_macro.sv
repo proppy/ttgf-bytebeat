@@ -18,7 +18,7 @@
 //   * While `ena == 1`, `u_icg_adc` gates `gclk_adc` to 1 pulse per 25 `clk` cycles (320.000 kHz)
 //     and `u_icg` gates `gclk` to 1 pulse per 250 `clk` cycles (32.000 kHz) so zero 8 MHz clock
 //     edges reach `u_adc_ramp_8b`, `u_megabytebeat`, or the East R-2R DAC drivers.
-//   * While `adc_mode[0] == 1'b0` (`00` or `10`), `adc8_en == 0` clamps all 4x 8-bit ADC ladders to 0 V (< 2 nA/ch).
+//   * While `adc_mode[1] == 1'b0` (`00` or `01`), `adc8_en == 0` clamps all 4x 8-bit ADC ladders to 0 V (< 2 nA/ch).
 //   * On a 1 -> 0 transition of `ena`, `ena_q` keeps `gclk` and `gclk_adc` alive for 1 cycle so the
 //     synchronous reset inside XLS `megabytebeat` and `adc_ramp_8b` clears all FFs cleanly.
 //   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s) drive all
@@ -27,8 +27,8 @@
 //   * Async digital inputs (`step_in`, `step_mode`, `t_reset`, `grain_up`, `grain_down`,
 //     `side[1:0]`, `adc_mode[1:0]`) are 2-FF synchronized on `gclk` (32.000 kHz -> zero dynamic
 //     switching while `ena == 0`). When their pads have internal pull-downs (`PD = vdd_bb_hi_s`),
-//     leaving them unconnected defaults to free-run playback on Side A (`side = 2'b00`) in 4-bit
-//     LUT baseline (`adc_mode = 2'b00`) with default 256-sample grain size (`grain_sel = 3`).
+//     leaving them unconnected defaults to free-run playback on Side A (`side = 2'b00`) using
+//     fixed per-track canonical defaults (`adc_mode = 2'b00`) with default 256-sample grain size (`grain_sel = 3`).
 
 `default_nettype none
 
@@ -167,13 +167,15 @@ module megabytebeat_macro (
     // 2-FF CDC synchronizers (`input_sync`, clocked on `gclk` = 32.000 kHz, tick_en=1) for
     // async Eurorack transport, grain-size controls, side selector & ADC mode — zero dynamic
     // switching when `ena == 0`:
-    //   - step_in:       `sync_edge` emits a single-tick rising-edge pulse (`step_rising`)
+    //   - step_in:       `sync_edge` emits a single-tick rising-edge pulse (`step_rising`,
+    //                    `SUPPRESS_RESET_EDGE=1` suppresses spurious edges if held HIGH across reset/wake-up)
     //   - step_mode:     static mode level (`sync_level`, 0 = free-run, 1 = external grain-step)
     //   - t_reset:       active-HIGH soft reset of `t` (`sync_level`)
-    //   - grain_up/down: `sync_edge` saturating increment/decrement of `grain_sel` (`0..7`),
-    //                    both high (`grain_up_lvl & grain_down_lvl`) snaps immediately to `3` (256)
+    //   - grain_up/down: `sync_edge` saturating increment/decrement of `grain_sel` (`0..7`,
+    //                    `SUPPRESS_RESET_EDGE=1`), both high (`grain_up_lvl & grain_down_lvl`) snaps
+    //                    immediately to `3` (256)
     //   - side[1:0]:     static LP bank (`0=SIDE_A`, `1=SIDE_B`, `2=BONUS`, `3=DMM`)
-    //   - adc_mode[1:0]: orthogonal 2-bit ADC mode (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=mirrored loopback)
+    //   - adc_mode[1:0]: 2-bit ADC mode (`00`=canonical defaults, `01`=4b ADC synth, `10`=8b ADC synth, `11`=8-ch ADC->DAC loopback)
     wire       step_sync_lvl, step_rising, step_sync_str;
     wire       step_mode_sync, mode_sync_edge, mode_sync_str;
     wire       t_rst_sync, trst_sync_edge, trst_sync_str;
@@ -186,7 +188,7 @@ module megabytebeat_macro (
     wire       adc_mode0_edge, adc_mode0_str;
     wire       adc_mode1_edge, adc_mode1_str;
 
-    input_sync #(.PULSE_STRETCH(1)) u_sync_step (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_step (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),
@@ -213,7 +215,7 @@ module megabytebeat_macro (
         .sync_edge      (trst_sync_edge),
         .sync_stretched (trst_sync_str)
     );
-    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_up (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_grain_up (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),
@@ -222,7 +224,7 @@ module megabytebeat_macro (
         .sync_edge      (grain_up_rising),
         .sync_stretched (grain_up_str)
     );
-    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_down (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_grain_down (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),
@@ -275,9 +277,9 @@ module megabytebeat_macro (
 
     // Standalone 4x 8-bit ramp ADC controller on clock-gated 320.000 kHz gclk_adc (8.000 MHz / 25):
     //   - 256-step sweep -> 0.800 ms (1.250 kHz) CV refresh on ua[15:12]
-    //   - Clamped to 0 V (step_eff = 8'hFF, < 2 nA/ch) whenever !analog_en or adc_mode_sync[0] == 0
-    //     (i.e. both 4-bit modes: 00 = 4b synth, 10 = 4b mirrored loopback)
-    wire        adc8_en         = analog_en & adc_mode_sync[0];
+    //   - Clamped to 0 V (step_eff = 8'hFF, < 2 nA/ch) whenever !analog_en or adc_mode_sync[1] == 0
+    //     (i.e. `00` = canonical defaults, `01` = 4b ADC synth)
+    wire        adc8_en         = analog_en & adc_mode_sync[1];
     wire [31:0] adc8b_in_packed = {7'b0, ua[15], 7'b0, ua[14], 7'b0, ua[13], 7'b0, ua[12]};
     wire        adc8_en_rdy;
     wire        adc8_in_rdy;

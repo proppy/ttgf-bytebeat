@@ -7,21 +7,30 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bytebeat.formulas import (  # noqa: E402
+    ADC_SWEEP_FRAMES,
     ATUNE_MASK_LUT,
+    DEFAULT_PARAM_SWEEP_DWELL,
     DEFAULT_PARAMS_24,
     FRACTAL_M0_LUT,
     FRACTAL_M1_LUT,
+    PARAM_SWEEP_INIT,
+    PARAM_SWEEP_STEPS,
     THE42_MASK_LUT,
     TRACK_NAMES_24,
     atunetoshare,
     eval_tracks,
     eval_tracks_24,
     fractaltrees,
+    param_sweep_cv_events,
+    param_sweep_schedule,
+    render_param_sweep_golden,
     sierpinskiharmony,
     the42melody,
     unpack_params,
@@ -277,41 +286,45 @@ def test_all_24_tracks_nontrivial_dynamics_and_knob_sensitivity():
             assert alt_wave != base_wave, "Track 22 (dmm_ramp) insensitive to knob a"
 
 
-def test_eval_tracks_24_adc8b_orthogonal_modes():
-    """Verify orthogonal `adc_mode[1:0]`: `00` 4b synth, `01` 8b synth (8 full-8b tracks), `10`/`11` mirrored loopback."""
-    from bytebeat.formulas import eval_tracks_24_adc8b
+def test_eval_tracks_24_adc8b_modes():
+    """Verify `adc_mode[1:0]`: `00` canonical defaults, `01` 4b synth, `10` 8b synth, `11` 8-ch loopback."""
+    from bytebeat.formulas import eval_tracks_24_adc8b, eval_tracks_24_defaults
 
     t = 0x123456
     p4 = (10, 2, 10, 5)
     p8 = (0x2A, 0x37, 0xA0, 0x81)
 
-    # 00: 4-bit synth ignores p8 completely.
-    assert eval_tracks_24_adc8b(t, 0b00, p4, p8) == eval_tracks_24(t, *p4)
-    assert eval_tracks_24_adc8b(t, 0b00, p4, (0, 0, 0, 0)) == eval_tracks_24(t, *p4)
+    # 00: fixed per-track canonical DEFAULT_PARAMS_24 ignores both p4 and p8 completely.
+    exp_def = [eval_tracks_24(t, *unpack_params(DEFAULT_PARAMS_24[i]))[i] for i in range(24)]
+    assert eval_tracks_24_defaults(t) == exp_def
+    assert eval_tracks_24_adc8b(t, 0b00, p4, p8) == exp_def
+    assert eval_tracks_24_adc8b(t, 0b00, (0, 0, 0, 0), (0, 0, 0, 0)) == exp_def
+    assert eval_tracks_24_adc8b(t, 0b00, (15, 15, 15, 15), (255, 255, 255, 255)) == exp_def
 
-    # 01: 8-bit synth ignores p4; full 8-bit resolution on T0, T1, T3, T5, T6, T8, T17, T21,
+    # 01: 4-bit synth ignores p8 completely.
+    assert eval_tracks_24_adc8b(t, 0b01, p4, p8) == eval_tracks_24(t, *p4)
+    assert eval_tracks_24_adc8b(t, 0b01, p4, (0, 0, 0, 0)) == eval_tracks_24(t, *p4)
+
+    # 10: 8-bit synth ignores p4; full 8-bit resolution on T0, T1, T3, T5, T6, T8, T17, T21,
     # targeted top 4 bits (p >> 4, 0..15) on shifts of the 13 affected overflow/silenced tracks (M-13),
     # and top 5 bits (p >> 3, 0..31) on unaffected tracks & non-shift multipliers.
-    m01 = eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), p8)
-    assert m01 == eval_tracks_24_adc8b(t, 0b01, (15, 15, 15, 15), p8)
+    m10 = eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), p8)
+    assert m10 == eval_tracks_24_adc8b(t, 0b10, (15, 15, 15, 15), p8)
     hi_base = eval_tracks_24(t, *(x >> 3 for x in p8))
     for idx in (2, 7, 10, 11, 13, 14, 16, 23):
-        assert m01[idx] == hi_base[idx], f"Track {idx} should match top-5-bit u5 eval"
+        assert m10[idx] == hi_base[idx], f"Track {idx} should match top-5-bit u5 eval"
     # Verify targeted u4 shift clamp on DmmRamp (T22): p0=20<<3=160 -> p0>>4=10 (NOT 20).
     assert (
-        eval_tracks_24_adc8b(0x12345678, 0b01, p4, (20 << 3, 0, 0, 0))[22]
+        eval_tracks_24_adc8b(0x12345678, 0b10, p4, (20 << 3, 0, 0, 0))[22]
         == (0x12345678 >> 10) & 0xFF
     )
     # T1 m0=0 divide-by-zero safety & boundary codes 0..255.
     for code in (0, 1, 127, 128, 254, 255):
-        out = eval_tracks_24_adc8b(t, 0b01, p4, (code, code, code, code))
+        out = eval_tracks_24_adc8b(t, 0b10, p4, (code, code, code, code))
         assert all(0 <= v <= 255 for v in out)
 
-    # 10: 4-bit mirrored loopback across all 8 Side A DACs.
-    assert eval_tracks_24_adc8b(t, 0b10, p4, p8) == [0xA0, 0x20, 0xA0, 0x50] * 2 + [0] * 16
-
-    # 11: 8-bit mirrored loopback across all 8 Side A DACs.
-    assert eval_tracks_24_adc8b(t, 0b11, p4, p8) == list(p8) * 2 + [0] * 16
+    # 11: combined 8-channel loopback: ua[4..7] = 4-bit ADCs << 4, ua[8..11] = 8-bit ADCs.
+    assert eval_tracks_24_adc8b(t, 0b11, p4, p8) == [0xA0, 0x20, 0xA0, 0x50, *p8] + [0] * 16
 
 
 def test_m13_targeted_8b_shift_clamp_zero_silence_and_u5_retention():
@@ -323,7 +336,7 @@ def test_m13_targeted_8b_shift_clamp_zero_silence_and_u5_retention():
     for knobs in ((135, 135, 135, 135), (255, 247, 255, 247)):
         seen: list[set[int]] = [set() for _ in range(24)]
         for t in (*range(0, 65536, 17), 0, 1, 32768, 32769, 65535):
-            out = eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), knobs)
+            out = eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), knobs)
             for idx, val in enumerate(out):
                 seen[idx].add(val)
         silent = [(i, TRACK_NAMES_24[i], sorted(seen[i])) for i in range(24) if len(seen[i]) < 2]
@@ -333,7 +346,7 @@ def test_m13_targeted_8b_shift_clamp_zero_silence_and_u5_retention():
     #     t=0x100001 (T15 has b+1=32 clearing bits 0..4, identical to 4b b=15 -> b+1=16).
     seen_max: list[set[int]] = [set() for _ in range(24)]
     for t in (*range(0, 65536, 17), 0, 1, 32768, 65535, 0x100001):
-        out = eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), (255, 255, 255, 255))
+        out = eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), (255, 255, 255, 255))
         for idx, val in enumerate(out):
             seen_max[idx].add(val)
     silent_max = [
@@ -352,8 +365,8 @@ def test_m13_targeted_8b_shift_clamp_zero_silence_and_u5_retention():
         + [(1 << 20) + 7, (1 << 21) + 7, (1 << 22) + 13]
     )
     for idx in (4, 6, 7, 10, 11, 13, 14, 15, 16, 18, 19):
-        w20 = [eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), p_u5_20)[idx] for t in probe_ts]
-        w21 = [eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), p_u5_21)[idx] for t in probe_ts]
+        w20 = [eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), p_u5_20)[idx] for t in probe_ts]
+        w21 = [eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), p_u5_21)[idx] for t in probe_ts]
         assert w20 != w21, (
             f"Track {idx} ({TRACK_NAMES_24[idx]}) lost u5 (16..31) sensitivity between p=160 and p=168"
         )
@@ -364,8 +377,8 @@ def test_m13_targeted_8b_shift_clamp_zero_silence_and_u5_retention():
         lo_p = nibble << 4
         hi_p = lo_p | 0xF
         exp = (t_probe >> nibble) & 0xFF
-        assert eval_tracks_24_adc8b(t_probe, 0b01, (0, 0, 0, 0), (lo_p, 0, 0, 0))[22] == exp
-        assert eval_tracks_24_adc8b(t_probe, 0b01, (0, 0, 0, 0), (hi_p, 0, 0, 0))[22] == exp
+        assert eval_tracks_24_adc8b(t_probe, 0b10, (0, 0, 0, 0), (lo_p, 0, 0, 0))[22] == exp
+        assert eval_tracks_24_adc8b(t_probe, 0b10, (0, 0, 0, 0), (hi_p, 0, 0, 0))[22] == exp
 
 
 def test_grain_size_table_and_advance_grain_golden():
@@ -434,3 +447,72 @@ def test_grain_size_table_and_advance_grain_golden():
         step_mode=True,
         t_rst=True,
     ) == (0, 0, 6)
+
+
+def test_param_sweep_schedule_and_cv_events() -> None:
+    """Verify hardware-aligned schedule length, step timing, and invalid-dwell rejection."""
+    assert PARAM_SWEEP_INIT == unpack_params(DEFAULT_PARAMS_24[0])
+    sched = param_sweep_schedule()
+    assert len(sched) == ADC_SWEEP_FRAMES + len(PARAM_SWEEP_STEPS) * DEFAULT_PARAM_SWEEP_DWELL
+    assert sched[:ADC_SWEEP_FRAMES] == [PARAM_SWEEP_INIT] * ADC_SWEEP_FRAMES
+    for idx, step in enumerate(PARAM_SWEEP_STEPS):
+        start = ADC_SWEEP_FRAMES + idx * DEFAULT_PARAM_SWEEP_DWELL
+        end = start + DEFAULT_PARAM_SWEEP_DWELL
+        assert sched[start:end] == [step] * DEFAULT_PARAM_SWEEP_DWELL
+
+    events = param_sweep_cv_events()
+    assert events == {
+        k * DEFAULT_PARAM_SWEEP_DWELL - 1: PARAM_SWEEP_STEPS[k]
+        for k in range(1, len(PARAM_SWEEP_STEPS))
+    }
+
+    # Verify non-default dwell (8 frames = 2 ADC sweeps per step) aligns cleanly too.
+    sched8 = param_sweep_schedule(frames_per_step=8)
+    assert len(sched8) == 4 + len(PARAM_SWEEP_STEPS) * 8
+    events8 = param_sweep_cv_events(frames_per_step=8)
+    assert events8[7] == PARAM_SWEEP_STEPS[1]
+    assert events8[15] == PARAM_SWEEP_STEPS[2]
+
+    for bad_dwell in (0, 2, 5, -4):
+        with pytest.raises(ValueError, match="frames_per_step"):
+            param_sweep_schedule(frames_per_step=bad_dwell)
+        with pytest.raises(ValueError, match="frames_per_step"):
+            param_sweep_cv_events(frames_per_step=bad_dwell)
+    with pytest.raises(ValueError, match="non-empty"):
+        param_sweep_schedule(steps=())
+
+
+def test_param_sweep_observability_across_tracks() -> None:
+    """Every parameter-dependent track diverges from static init, and every transition is audible."""
+    sched = param_sweep_schedule()
+    swept = render_param_sweep_golden(sched, 24, eval_tracks_24)
+    assert swept == render_param_sweep_golden(sched, 24)
+    static = render_param_sweep_golden([PARAM_SWEEP_INIT] * len(sched), 24, eval_tracks_24)
+
+    # All 23 parameter-dependent tracks (0..22; track 23 `dmm_staircase = t >> 8` is param-invariant).
+    for idx in range(23):
+        assert any(b != 0 for b in swept[idx]), f"Track {idx} silent during param sweep"
+        assert swept[idx] != static[idx], f"Track {idx} did not diverge from static INIT_PARAMS"
+
+    # Every transition boundary changes output on both TT (0..4) and ISHI-KAI (0..23).
+    segments = [PARAM_SWEEP_INIT, *PARAM_SWEEP_STEPS]
+    for seg_idx in range(1, len(segments)):
+        prev_p, cur_p = segments[seg_idx - 1], segments[seg_idx]
+        t0 = seg_idx * ADC_SWEEP_FRAMES
+        tt_changed = any(
+            eval_tracks_24(t, *cur_p)[:5] != eval_tracks_24(t, *prev_p)[:5]
+            for t in range(t0, t0 + ADC_SWEEP_FRAMES)
+        )
+        assert tt_changed, f"Segment {seg_idx} ({prev_p} -> {cur_p}) had no TT track delta"
+
+
+def test_param_sweep_steps_hysteresis_single_sweep_safe() -> None:
+    """Ensure no consecutive step uses a non-rail 1-LSB delta blocked by ISHI-KAI 1-LSB hysteresis."""
+    for step_idx in range(1, len(PARAM_SWEEP_STEPS)):
+        prev_p = PARAM_SWEEP_STEPS[step_idx - 1]
+        cur_p = PARAM_SWEEP_STEPS[step_idx]
+        for ch, (p, c) in enumerate(zip(prev_p, cur_p, strict=True)):
+            assert not (abs(c - p) == 1 and c not in (0, 15)), (
+                f"PARAM_SWEEP_STEPS[{step_idx - 1}->{step_idx}] ch{ch}: "
+                f"{p}->{c} is a non-rail 1-LSB step blocked by 1-LSB ADC hysteresis on 1-sweep dwell"
+            )

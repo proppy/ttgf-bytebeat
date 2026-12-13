@@ -23,8 +23,9 @@ if str(REPO_ROOT) not in sys.path:
 
 import adc  # noqa: E402
 import dac  # noqa: E402
-from ishikai import stage_bundle  # noqa: E402
-from stuff import analog, analog_model, chip  # noqa: E402
+from ishikai import floorplan as ishikai_floorplan, stage_bundle  # noqa: E402
+from stuff import analog, analog_model, chip, gf180  # noqa: E402
+from ttgf import floorplan as tt_floorplan  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +214,18 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
     sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
     pins = (ISHIKAI_DIR / "pin_order.cfg").read_text(encoding="utf-8")
 
-    # Both ports declared in megabytebeat_macro.sv and synchronized with PULSE_STRETCH(1) on gclk.
-    for sig, inst in (("grain_up", "u_sync_grain_up"), ("grain_down", "u_sync_grain_down")):
+    # Edge-detected inputs synchronized with PULSE_STRETCH(1), SUPPRESS_RESET_EDGE(1) on gclk (M-14/CDC-3).
+    for sig, inst in (
+        ("step_in", "u_sync_step"),
+        ("grain_up", "u_sync_grain_up"),
+        ("grain_down", "u_sync_grain_down"),
+    ):
         assert re.search(rf"input\s+wire\s+{sig}\b", sv), f"Missing {sig} port in macro SV"
         assert re.search(
-            rf"input_sync\s*#\(\.PULSE_STRETCH\(1\)\)\s+{inst}\s*\([\s\S]*?\.clk\s*\(gclk\)"
-            rf"[\s\S]*?\.async_in\s*\({sig}\)",
+            rf"input_sync\s*#\(\.PULSE_STRETCH\(1\)\s*,\s*\.SUPPRESS_RESET_EDGE\(1\)\)\s+{inst}"
+            rf"\s*\([\s\S]*?\.clk\s*\(gclk\)[\s\S]*?\.async_in\s*\({sig}\)",
             sv,
-        ), f"Missing PULSE_STRETCH(1) gclk input_sync {inst} for {sig}"
+        ), f"Missing PULSE_STRETCH(1), SUPPRESS_RESET_EDGE(1) gclk input_sync {inst} for {sig}"
 
     # Both constrained in SDC `dig_inputs`.
     m_dig = re.search(r"set\s+dig_inputs\s+\[get_ports\s+\{([^}]+)\}\]", sdc)
@@ -232,6 +237,12 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
     south_section = pins.split("#S", 1)[1].split("#W", 1)[0]
     south_pins = {line.strip() for line in south_section.splitlines() if line.strip()}
     assert {"grain_up", "grain_down"} <= south_pins
+
+    # `adc_mode[1:0]` gating contract: 8-bit ADCs clamp to 0 V in `00` (canonical defaults) and
+    # `01` (4b synth), and enable strictly when `adc_mode_sync[1]` is high (`10` 8b synth, `11` loopback).
+    assert re.search(r"wire\s+adc8_en\s*=\s*analog_en\s*&\s*adc_mode_sync\[1\]\s*;", sv), (
+        "Expected `wire adc8_en = analog_en & adc_mode_sync[1];` in ishikai/megabytebeat_macro.sv"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +276,7 @@ def test_spef_3bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
 
 
 def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
-    """Verify `chip.plan_ishikai_placements` places all 16 macros inside CORE_AREA with zero overlap."""
+    """Verify `ishikai.floorplan.plan_ishikai_placements` places all 16 macros inside CORE_AREA with zero overlap."""
     core_stub = tmp_path / "megabytebeat.v"
     core_stub.write_text(
         "\n".join(
@@ -291,7 +302,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     )
 
     base_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
-    macros_by_cell, drv_placements = chip.plan_ishikai_placements(
+    macros_by_cell, drv_placements = ishikai_floorplan.plan_ishikai_placements(
         core_stub, base_cfg, ISHIKAI_DIR / "pin_order.cfg", adc8_verilog_path=adc8_stub
     )
     assert len(macros_by_cell[chip.ADC_CELL_NAME]) == 4
@@ -338,8 +349,8 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
             di = drv_placements[f"{pref}.{suf}"]
             x, y = di["location"]
             flip_x = di["orientation"] in ("S", "FN")
-            zx0 = x + (chip.CLKBUF20_W - 33.13) if flip_x else x + 12.74
-            zx1 = x + (chip.CLKBUF20_W - 12.74) if flip_x else x + 33.13
+            zx0 = x + (gf180.CLKBUF20_W - 33.13) if flip_x else x + 12.74
+            zx1 = x + (gf180.CLKBUF20_W - 12.74) if flip_x else x + 33.13
             dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
             dy = abs((y + 1.96) - (my + yoff))
             dist = dx + dy
@@ -348,8 +359,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
 
     # Verify generate_config emits FIRM stdcell pinning via pdn_cfg.tcl and omits
     # MANUAL_GLOBAL_PLACEMENTS so Odb.ManualGlobalPlacement never downgrades FIRM back to PLACED.
-    out_cfg = chip.generate_config(
-        target="ishikai",
+    out_cfg = ishikai_floorplan.generate_config(
         verilog_path=core_stub,
         out_path=tmp_path / "gen" / "ishikai_config.yaml",
         adc8_verilog_path=adc8_stub,
@@ -579,8 +589,7 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    out_cfg = chip.generate_config(
-        target="ishikai",
+    out_cfg = ishikai_floorplan.generate_config(
         verilog_path=core_stub,
         out_path=tmp_path / "gen" / "ishikai_config.yaml",
         adc8_verilog_path=adc8_stub,
@@ -678,7 +687,7 @@ def test_tinytapeout_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         (REPO_ROOT / "ttgf/config.json").read_text(encoding="utf-8"),
         object_pairs_hook=lambda pairs: {k: v for k, v in pairs if k != "//"},
     )
-    vsrc_by_net = chip.plan_tinytapeout_vsrc_locations(tt_cfg, def_tmpl)
+    vsrc_by_net = tt_floorplan.plan_tinytapeout_vsrc_locations(tt_cfg, def_tmpl)
     assert list(vsrc_by_net.keys()) == ["VPWR", "VGND"]
     vpwr_pts = vsrc_by_net["VPWR"]
     vgnd_pts = vsrc_by_net["VGND"]
@@ -1163,11 +1172,11 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
         "fillcap_32": 1,
         "fillcap_64": 1,
     }
-    expected_pf = (1 + 2 + 4 + 8 + 16) * chip.FILLCAP_4_CAP_FF * 1e-3
+    expected_pf = (1 + 2 + 4 + 8 + 16) * gf180.FILLCAP_4_CAP_FF * 1e-3
     assert c_pf == pytest.approx(expected_pf, rel=1e-6)
 
-    ish = chip.calibrated_pdn_profile("ishikai")
-    tt = chip.calibrated_pdn_profile("tinytapeout")
+    ish = ishikai_floorplan.calibrated_pdn_profile()
+    tt = tt_floorplan.calibrated_pdn_profile()
     assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
     assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]
     # M-07 (F-04): realistic post-PnR default_decap_pf & ERROR_ON_MAGIC_DRC enabled
@@ -1206,7 +1215,6 @@ def test_ishikai_render_dieshot_silicon_palette(tmp_path: Path) -> None:
     """Verify `ishikai.dieshot` / `analog.render_gds(..., style='silicon')` renders without PDK `.lyp`."""
     import klayout.db as kdb
     from ishikai import dieshot as ishikai_dieshot
-    from stuff import gf180
 
     gds_path = tmp_path / "mini_macro.gds"
     ly = kdb.Layout()
@@ -1252,3 +1260,48 @@ def test_ishikai_and_release_workflow_render_wiring() -> None:
     assert liner_meta[0] == ("the 42 melody", "people on irc (2011)")
     assert liner_meta[13] == ("Neurofunk", "SthephanShi (2022)")
     assert liner_meta[23] == ("DMM Staircase (`t[8+:u8]`)", "bring-up")
+
+
+def test_all_tier_wav_artifact_upload_wiring() -> None:
+    """Verify every WAV-producing CI tier uploads a dedicated WAV artifact from its real output dir."""
+    expected = (
+        ("bytebeat.yaml", "bytebeat", "xls-jit-wav-outputs", "gen/output/dslx"),
+        ("ishikai.yaml", "gl_test", "ishikai-gl-wav-outputs", "gen/output/ishikai"),
+        ("ishikai.yaml", "ams_test", "ishikai-wav-outputs", "gen/output/ishikai"),
+        ("ishikai.yaml", "cosim_test", "ishikai-cosim-wav-outputs", "gen/output/ishikai_cosim"),
+        ("gds.yaml", "gl_test", "tt-wav-outputs", "gen/output/tt/**/*.wav"),
+    )
+    workflows: dict[str, dict] = {}
+    for wf_name, job_name, artifact_name, expected_path in expected:
+        wf = workflows.setdefault(
+            wf_name,
+            yaml.safe_load((REPO_ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8")),
+        )
+        steps = wf["jobs"][job_name]["steps"]
+        upload_steps = [
+            step
+            for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+            and step.get("with", {}).get("name") == artifact_name
+        ]
+        assert len(upload_steps) == 1, (
+            f"{wf_name} job {job_name!r} must define exactly one upload-artifact step "
+            f"named {artifact_name!r}"
+        )
+        step = upload_steps[0]
+        assert step.get("if") in ("success() || failure()", "always()"), (
+            f"{wf_name}:{job_name}:{artifact_name} must run on success or failure"
+        )
+        assert step["with"]["path"].strip() == expected_path
+
+    # Confirm upload roots align with the Python test output directories so artifacts are populated.
+    from bytebeat import test_wav_xls_jit
+    from ishikai import test_ishikai_ngspice
+    from stuff import runner
+
+    assert (test_wav_xls_jit.OUTPUT_DIR / "dslx").relative_to(REPO_ROOT) == Path("gen/output/dslx")
+    assert (runner.OUTPUT_DIR / "ishikai").relative_to(REPO_ROOT) == Path("gen/output/ishikai")
+    assert (runner.OUTPUT_DIR / "tt").relative_to(REPO_ROOT) == Path("gen/output/tt")
+    assert test_ishikai_ngspice.COSIM_WAV_DIR.parent.relative_to(REPO_ROOT) == Path(
+        "gen/output/ishikai_cosim"
+    )

@@ -9,6 +9,8 @@ Imported by the converged cocotb/AMS suites (`stuff/top_cocotb.py`, `stuff/top_c
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 THE42_MASK_LUT: tuple[int, ...] = (
     14,
     18,
@@ -325,6 +327,11 @@ def unpack_params(packed: int) -> tuple[int, int, int, int]:
     return (packed & 0xF, (packed >> 4) & 0xF, (packed >> 8) & 0xF, (packed >> 12) & 0xF)
 
 
+_DEFAULT_PARAMS_24_UNPACKED: tuple[tuple[int, int, int, int], ...] = tuple(
+    unpack_params(p) for p in DEFAULT_PARAMS_24
+)
+
+
 def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     return [
         *eval_tracks(t, a, b, c, d),
@@ -350,19 +357,52 @@ def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     ]
 
 
+def eval_tracks_24_defaults(t: int) -> list[int]:
+    """Evaluate all 24 tracks at their per-track canonical `DEFAULT_PARAMS_24` presets."""
+    p = _DEFAULT_PARAMS_24_UNPACKED
+    return [
+        the42melody(t, THE42_MASK_LUT[p[0][0]], p[0][2]),
+        fractaltrees(t, FRACTAL_M0_LUT[p[1][0]], FRACTAL_M1_LUT[p[1][2]]),
+        untitleddroid(t, *p[2]),
+        atunetoshare(t, p[3][0], p[3][1], ATUNE_MASK_LUT[p[3][2]]),
+        sierpinskiharmony(t, *p[4]),
+        viznut_orig(t, *p[5]),
+        lost_in_space(t, *p[6]),
+        viznut_melody(t, *p[7]),
+        rrrola_ca98(t, *p[8]),
+        street_surfer(t, *p[9]),
+        viznut_xpansive_varjo(t, *p[10]),
+        stimmer_melody(t, *p[11]),
+        crowd(t, *p[12]),
+        neurofunk(t, *p[13]),
+        aliens_encounter_drums(t, *p[14]),
+        child_swings(t, *p[15]),
+        stephth_drums(t, *p[16]),
+        tejeez_123(t, *p[17]),
+        eight_bit_echo(t, *p[18]),
+        hard_level(t, *p[19]),
+        tejeez_1st(t, *p[20]),
+        visy_1st(t, *p[21]),
+        dmm_ramp(t, p[22][0]),
+        dmm_staircase(t),
+    ]
+
+
 def eval_tracks_24_adc8b(
     t: int,
     adc_mode: int,
     params_4b: tuple[int, int, int, int],
     params_8b: tuple[int, int, int, int],
 ) -> list[int]:
-    """Exact 24-track bytebeat/loopback reference matching `MegaBytebeat::samples_8b`."""
+    """Exact 24-track bytebeat/loopback reference matching `ishikai_megabytebeat::samples_8b`."""
     a, b, c, d = (x & 0xF for x in params_4b)
     p0, p1, p2, p3 = (x & 0xFF for x in params_8b)
 
     if adc_mode == 0b00:
-        return eval_tracks_24(t, a, b, c, d)
+        return eval_tracks_24_defaults(t)
     if adc_mode == 0b01:
+        return eval_tracks_24(t, a, b, c, d)
+    if adc_mode == 0b10:
         a8, b8, c8, d8 = p0 >> 3, p1 >> 3, p2 >> 3, p3 >> 3
         sa, sb, sc, sd = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
         tracks = eval_tracks_24(t, a8, b8, c8, d8)
@@ -391,12 +431,8 @@ def eval_tracks_24_adc8b(
         tracks[20] = tejeez_1st(t, sa, sb, c8, sd)
         tracks[22] = dmm_ramp(t, sa)
         return tracks
-    if adc_mode == 0b10:
-        lb = [a << 4, b << 4, c << 4, d << 4]
-        return lb + lb + [0] * 16
     if adc_mode == 0b11:
-        lb = [p0, p1, p2, p3]
-        return lb + lb + [0] * 16
+        return [a << 4, b << 4, c << 4, d << 4, p0, p1, p2, p3] + [0] * 16
     raise ValueError(f"Invalid adc_mode: {adc_mode}")
 
 
@@ -476,3 +512,85 @@ def advance_grain(
         next_off = 0 if off >= length else off
         return (base, next_off, next_sel)
     return ((t_eff + (1 if sample_tick else 0)) & 0xFFFFFFFF, 0, next_sel)
+
+
+# Deterministic 4-bit CV-sweep stimulus schedule shared across XLS IR-JIT, RTL/GL cocotb,
+# cocotbext-ams, and ngspice d_cosim lowering tiers.
+ADC_SWEEP_FRAMES = (
+    4  # 16 core ticks @ 32 kHz = 4 audio samples @ 8 kHz (0.5 ms per 4-bit ADC sweep)
+)
+PARAM_SWEEP_INIT: tuple[int, int, int, int] = (0xA, 0x2, 0xA, 0x0)  # AdcState reset default 0x0a2a
+# Deterministic 4-bit CV step sequence shared across XLS IR-JIT, RTL/GL cocotb, and cocotbext-ams:
+#   - Steps 0..1 mirror `ishikai/test_cosim.spice`'s Sweep 1/2 -> mid-run CV step (`[5,1,2,0] -> [5,10,4,15]`)
+#   - Steps 2..3 cover boundary corners (`0x0000` mod/shift-by-0 guard and `0xFFFF` max LUT nibbles)
+#   - Steps 4..6 exercise multi-channel mid-range modulation across all 23 parameter-dependent tracks
+#     with `|delta| >= 2` (or rail) on every changing channel so 1-sweep dwell is bit-exact under
+#     ISHI-KAI's 1-LSB digital ADC hysteresis (`HYSTERESIS=true`) as well as TT (`HYSTERESIS=false`).
+PARAM_SWEEP_STEPS: tuple[tuple[int, int, int, int], ...] = (
+    (0x5, 0x1, 0x2, 0x0),
+    (0x5, 0xA, 0x4, 0xF),
+    (0x0, 0x0, 0x0, 0x0),
+    (0xF, 0xF, 0xF, 0xF),
+    (0x3, 0x1, 0x2, 0x4),
+    (0x6, 0x3, 0x0, 0x2),
+    (0x9, 0x5, 0x2, 0x6),
+)
+DEFAULT_PARAM_SWEEP_DWELL = ADC_SWEEP_FRAMES  # 4 frames/step -> 32 samples (4.0 ms @ 8 kHz)
+
+
+def param_sweep_schedule(
+    steps: tuple[tuple[int, int, int, int], ...] = PARAM_SWEEP_STEPS,
+    *,
+    frames_per_step: int = DEFAULT_PARAM_SWEEP_DWELL,
+    init_params: tuple[int, int, int, int] = PARAM_SWEEP_INIT,
+) -> list[tuple[int, int, int, int]]:
+    """Return the per-sample active `(a, b, c, d)` schedule matching hardware 4-bit ADC latency.
+
+    Hardware starts at `init_params` for the first `ADC_SWEEP_FRAMES` (4) audio samples while
+    Sweep 0 captures `steps[0]`, then activates each `steps[k]` for `frames_per_step` samples.
+    """
+    if frames_per_step < ADC_SWEEP_FRAMES or frames_per_step % ADC_SWEEP_FRAMES != 0:
+        raise ValueError(
+            f"frames_per_step must be a positive multiple of {ADC_SWEEP_FRAMES}, "
+            f"got {frames_per_step}"
+        )
+    if not steps:
+        raise ValueError("steps must be non-empty")
+    schedule: list[tuple[int, int, int, int]] = [init_params] * ADC_SWEEP_FRAMES
+    for params in steps:
+        schedule.extend([params] * frames_per_step)
+    return schedule
+
+
+def param_sweep_cv_events(
+    steps: tuple[tuple[int, int, int, int], ...] = PARAM_SWEEP_STEPS,
+    *,
+    frames_per_step: int = DEFAULT_PARAM_SWEEP_DWELL,
+) -> dict[int, tuple[int, int, int, int]]:
+    """Return `{sample_idx: cv_params}` update schedule aligned to 16-tick 4-bit ADC boundaries.
+
+    Assumes `steps[0]` is driven prior to reset release so Sweep 0 commits it at `tick = 16`
+    (active starting at sample `t = 4`). Each subsequent `steps[k]` (`k >= 1`) is driven at the
+    start of sample `k * frames_per_step - 1` (immediately before `tick = 4 * k * frames_per_step`),
+    sweeping cleanly across the 16-tick window and committing for sample `4 + k * frames_per_step`.
+    """
+    if frames_per_step < ADC_SWEEP_FRAMES or frames_per_step % ADC_SWEEP_FRAMES != 0:
+        raise ValueError(
+            f"frames_per_step must be a positive multiple of {ADC_SWEEP_FRAMES}, "
+            f"got {frames_per_step}"
+        )
+    return {k * frames_per_step - 1: steps[k] for k in range(1, len(steps))}
+
+
+def render_param_sweep_golden(
+    schedule: list[tuple[int, int, int, int]],
+    n_tracks: int,
+    eval_fn: Callable[[int, int, int, int, int], list[int]] = eval_tracks_24,
+) -> list[bytes]:
+    """Evaluate `eval_fn(t, a, b, c, d)` across `schedule` into per-track 8-bit PCM byte strings."""
+    tracks = [bytearray() for _ in range(n_tracks)]
+    for t, params in enumerate(schedule):
+        vals = eval_fn(t, *params)
+        for idx in range(n_tracks):
+            tracks[idx].append(vals[idx])
+    return [bytes(buf) for buf in tracks]

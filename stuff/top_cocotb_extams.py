@@ -100,7 +100,7 @@ async def cocotb_mixed_signal_ams_end_to_end(dut):
 
     dac0_sel, dac1_sel = 2, 1  # untitleddroid on DAC0, fractaltrees on DAC1 (TT)
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel, side=0)
+    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel, side=0, adc_mode=0b01)
 
     adc_ams = AdcAmsBridge.create(
         dut,
@@ -359,7 +359,7 @@ async def cocotb_dac_ams_dc_vs_tran(dut, start: int, end: int):
         4,
     )  # TT: untitleddroid & sierpinskiharmony; ISHI-KAI Side A includes both on ch2,4
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=dac_sels[0], dac1_sel=dac_sels[1], side=0)
+    await adapter.init_in_reset(dac0_sel=dac_sels[0], dac1_sel=dac_sels[1], side=0, adc_mode=0b01)
 
     ams = DacAmsBridge.create(
         dut,
@@ -436,7 +436,7 @@ async def cocotb_dac_ams_pvt(
     spef_path = resolve_variant_spef(variant)
     dac_sels = (2, 4)  # untitleddroid (128->127) and sierpinskiharmony (127->128) in frames 124:132
     adapter = TopDutAdapter(dut, variant, vdd=vdd)
-    await adapter.init_in_reset(dac0_sel=dac_sels[0], dac1_sel=dac_sels[1], side=0)
+    await adapter.init_in_reset(dac0_sel=dac_sels[0], dac1_sel=dac_sels[1], side=0, adc_mode=0b01)
 
     ams = DacAmsBridge.create(
         dut,
@@ -541,7 +541,7 @@ async def cocotb_adc_ams_pvt(
     )
 
     adapter = TopDutAdapter(dut, variant, vdd=vdd)
-    await adapter.init_in_reset(dac0_sel=2, dac1_sel=1, side=0)
+    await adapter.init_in_reset(dac0_sel=2, dac1_sel=1, side=0, adc_mode=0b01)
 
     trips = _get_adc_trip_points(adc_ams)
     assert 0.0 < trips[0] < trips[-1] < vdd, (

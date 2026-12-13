@@ -16,7 +16,16 @@ import os
 
 import cocotb
 
-from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
+from bytebeat.formulas import (
+    DEFAULT_PARAM_SWEEP_DWELL,
+    PARAM_SWEEP_STEPS,
+    TRACK_NAMES_24,
+    eval_tracks_24,
+    eval_tracks_24_defaults,
+    param_sweep_cv_events,
+    param_sweep_schedule,
+    render_param_sweep_golden,
+)
 from stuff.analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge
 from stuff.harness import (
     TopDutAdapter,
@@ -36,13 +45,8 @@ from stuff.runner import (
     sim_suffix,
 )
 from stuff.wav import (
-    DEFAULT_PARAM_SWEEP_DWELL,
-    PARAM_SWEEP_STEPS,
     SAMPLE_RATE,
-    param_sweep_cv_events,
-    param_sweep_schedule,
     quantize_voltages_8bit,
-    render_param_sweep_golden,
     write_wav,
     write_wav_16bit,
 )
@@ -78,7 +82,11 @@ async def cocotb_wav_ams(dut):
 
     golden = [bytearray() for _ in range(variant.n_tracks)]
     for t in range(num_samples):
-        vals = eval_tracks_24(t, *INIT_PARAMS)
+        vals = (
+            eval_tracks_24_defaults(t)
+            if variant.name == "ishikai"
+            else eval_tracks_24(t, *INIT_PARAMS)
+        )
         for idx in range(variant.n_tracks):
             golden[idx].append(vals[idx])
 
@@ -131,7 +139,7 @@ async def cocotb_wav_param_sweep_ams(dut):
     num_samples = len(schedule)
 
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0)
+    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0, adc_mode=0b01)
     adc_ams = AdcAmsBridge.create(
         dut,
         drive_handle=dut.ua_in,

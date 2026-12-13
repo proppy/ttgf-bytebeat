@@ -1,20 +1,19 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// ISHI-KAI 5.0 V VDD_BB top-level specialization composed from target-agnostic child procs:
-//   - `adc_ramp::AdcRamp4b<true>`: 4x 4-bit ramp ADCs with 1-LSB digital hysteresis (`ua[3:0]`)
-//     + 8 kHz `sample_tick`
-//   - `IshikaiParamStage`: orthogonal 2-bit `AdcMode` selector multiplexing 4-bit ADC knobs
-//     against external 4x 8-bit ADC parameters (`params_8b_r`, `ua[15:12]`) + `grain_cmd_r` decode
-//   - `megabytebeat::MegaBytebeatSynth<24, true>`: 24-track bytebeat synthesizer + variable-grain
-//     transport (`t: u32`, `grain_off: u11`, `grain_sel: u3`)
-//   - `IshikaiOutput`: single 24x8-bit `pcm` frame register (muxing frame-synchronous mirrored
-//     loopback before the register for zero duplicate FFs and pure FF-to-FF `gclk_adc -> gclk`
-//     isolation) + 2-bit LP `Side` bank selector (`SIDE_A` 0..7, `SIDE_B` 8..15, `BONUS` 16..23,
-//     `DMM` Track 23 broadcast) driving 8 simultaneous 8-bit poly R-2R DACs (`ua[11:4]`)
+// ISHI-KAI 5.0 V VDD_BB top-level specialization composed from target-agnostic building blocks:
+//   - `adc_ramp::AdcState<u32:4, true>`: 4x 4-bit ramp ADCs with 1-LSB digital hysteresis (`ua[3:0]`)
+//   - `MegaBytebeatIshikai`: 2-bit `AdcMode` selector (`00` canonical defaults, `01` 4b synth, `10`
+//     8b synth, `11` combined 8-ch loopback) + `grain_cmd_r` decode +
+//     `megabytebeat::MegaBytebeatState<u32:24, true>` (`/4` 8 kHz strobe + 24-track bytebeat +
+//     variable-grain transport `t: u32`, `grain_off: u11`, `grain_sel: u3` + single 24x8-bit `pcm`
+//     frame register muxing frame-synchronous combined 8-ch loopback before the register for zero
+//     duplicate FFs and pure FF-to-FF `gclk_adc -> gclk` isolation) + 2-bit LP `Side` bank selector
+//     (`SIDE_A` 0..7, `SIDE_B` 8..15, `BONUS` 16..23, `DMM` Track 23 broadcast) driving 8
+//     simultaneous 8-bit poly R-2R DACs (`ua[11:4]`)
 //
-// Zero dead ports (`dac_ext_r`, `uo_s`, `uio_s` removed); internal channels use `chan<T, u32:0>`
-// cut-through wrappers (`stuff/xls_fifo_wrapper.v`) for single-cycle 1-stage pipelining.
+// Single flat 1-stage proc with zero dead ports (`dac_ext_r`, `uo_s`, `uio_s` removed) and zero
+// internal FIFO wrappers.
 
 #![feature(explicit_state_access)]
 
@@ -37,48 +36,60 @@ pub enum Side : u2 {
     DMM = 3,
 }
 
-// Exhaustive orthogonal 2-bit ADC mode (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=loopback):
-//   - `SYNTH_4B`    (2'b00): 4-bit synth (8-bit ADCs gated off)
-//   - `SYNTH_8B`    (2'b01): 8-bit synth (full 8-bit on T0, T1, T3, T5, T6, T8, T17, T21; u4 hi on 13 clamped shift tracks; u5 hi on unaffected tracks & multipliers)
-//   - `LOOPBACK_4B` (2'b10): 4-bit ADC -> DAC mirrored loopback (`[a<<4, b<<4, c<<4, d<<4] x2`)
-//   - `LOOPBACK_8B` (2'b11): 8-bit ADC -> DAC mirrored loopback (`[p0, p1, p2, p3] x2`)
+// Exhaustive 2-bit ADC mode (`bit 1`: 0 = 8-bit ADCs clamped to 0 V, 1 = 8-bit ADCs enabled):
+//   - `SYNTH_DEFAULT` (2'b00): fixed per-track canonical `DEFAULT_PARAMS_24` across all 24 tracks (8b ADCs gated off)
+//   - `SYNTH_4B`      (2'b01): live 4-bit ADC synth (`ua[3:0]`, 8b ADCs gated off)
+//   - `SYNTH_8B`      (2'b10): live 8-bit ADC synth (`ua[15:12]`, full 8-bit on T0, T1, T3, T5, T6, T8, T17, T21; u4 hi on 13 clamped shift tracks; u5 hi on unaffected tracks & multipliers)
+//   - `LOOPBACK`      (2'b11): combined 8-ch ADC -> DAC loopback (`[adc4[0..3] << 4, adc8[0..3]]` on `ua[4..11]` with `side = 2'b00`)
 pub enum AdcMode : u2 {
-    SYNTH_4B = 0,
-    SYNTH_8B = 1,
-    LOOPBACK_4B = 2,
-    LOOPBACK_8B = 3,
+    SYNTH_DEFAULT = 0,
+    SYNTH_4B = 1,
+    SYNTH_8B = 2,
+    LOOPBACK = 3,
 }
 
 pub fn adc_mode_uses_8b(mode: AdcMode) -> bool {
     match mode {
-        AdcMode::SYNTH_4B | AdcMode::LOOPBACK_4B => false,
-        AdcMode::SYNTH_8B | AdcMode::LOOPBACK_8B => true,
+        AdcMode::SYNTH_DEFAULT | AdcMode::SYNTH_4B => false,
+        AdcMode::SYNTH_8B | AdcMode::LOOPBACK => true,
     }
 }
 
 pub fn adc_mode_is_loopback(mode: AdcMode) -> bool {
     match mode {
-        AdcMode::SYNTH_4B | AdcMode::SYNTH_8B => false,
-        AdcMode::LOOPBACK_4B | AdcMode::LOOPBACK_8B => true,
+        AdcMode::SYNTH_DEFAULT | AdcMode::SYNTH_4B | AdcMode::SYNTH_8B => false,
+        AdcMode::LOOPBACK => true,
     }
 }
 
-pub fn loopback_quad(packed_params: u16, params_8b: u32, use_8b: bool) -> u8[4] {
-    if use_8b {
-        u8[4]:[params_8b[0+:u8], params_8b[8+:u8], params_8b[16+:u8], params_8b[24+:u8]]
-    } else {
-        u8[4]:[
-            (packed_params[0+:u4] as u8) << u8:4,
-            (packed_params[4+:u4] as u8) << u8:4,
-            (packed_params[8+:u4] as u8) << u8:4,
-            (packed_params[12+:u4] as u8) << u8:4,
-        ]
+pub fn track_params_for_mode(
+    mode: AdcMode,
+    packed_params: u16,
+    params_8b: u32,
+) -> bytebeat::TrackParams24 {
+    match mode {
+        AdcMode::SYNTH_DEFAULT => bytebeat::default_track_params(),
+        AdcMode::SYNTH_4B => bytebeat::broadcast_4b(packed_params),
+        AdcMode::SYNTH_8B | AdcMode::LOOPBACK => bytebeat::broadcast_8b(params_8b),
     }
 }
 
-pub fn mirror_loopback_24(quad: u8[4]) -> u8[megabytebeat::N_TRACKS_24] {
+pub fn loopback_oct(packed_params: u16, params_8b: u32) -> u8[N_DAC] {
+    u8[N_DAC]:[
+        (packed_params[0+:u4] as u8) << u8:4,
+        (packed_params[4+:u4] as u8) << u8:4,
+        (packed_params[8+:u4] as u8) << u8:4,
+        (packed_params[12+:u4] as u8) << u8:4,
+        params_8b[0+:u8],
+        params_8b[8+:u8],
+        params_8b[16+:u8],
+        params_8b[24+:u8],
+    ]
+}
+
+pub fn loopback_frame_24(oct: u8[N_DAC]) -> u8[megabytebeat::N_TRACKS_24] {
     u8[megabytebeat::N_TRACKS_24]:[
-        quad[0], quad[1], quad[2], quad[3], quad[0], quad[1], quad[2], quad[3], u8:0, ...
+        oct[0], oct[1], oct[2], oct[3], oct[4], oct[5], oct[6], oct[7], u8:0, ...
     ]
 }
 
@@ -89,14 +100,9 @@ pub fn samples_8b(
     adc_mode: AdcMode,
     params_8b: u32,
 ) -> u8[megabytebeat::N_TRACKS_24] {
-    let use_8b = adc_mode_uses_8b(adc_mode);
-    let sp = if use_8b {
-        bytebeat::SynthParams::from_8b(params_8b)
-    } else {
-        bytebeat::SynthParams::from_4b(packed_params)
-    };
-    let synth = bytebeat::all_samples_with(t, sp);
-    let lb = mirror_loopback_24(loopback_quad(packed_params, params_8b, use_8b));
+    let tp = track_params_for_mode(adc_mode, packed_params, params_8b);
+    let synth = bytebeat::all_samples_with_tracks(t, tp);
+    let lb = loopback_frame_24(loopback_oct(packed_params, params_8b));
     if adc_mode_is_loopback(adc_mode) { lb } else { synth }
 }
 
@@ -110,119 +116,26 @@ pub fn select_side_dacs(pcm: u8[megabytebeat::N_TRACKS_24], side: Side) -> u8[N_
     }
 }
 
-// Control bundle forwarded from `IshikaiParamStage` to `IshikaiOutput`.
-struct IshikaiCtrl {
-    en: bool,
-    is_lb: bool,
-    lb_quad: u8[4],
-}
-
-// ISHI-KAI front-end (no user state; synthesizes 2 XLS diamond-channel `already_done_reg` FFs
-// synchronously reset to 0): resolves `AdcMode` to `SynthParams` (sharing one 24-track synth
-// datapath across 4-bit and 8-bit ADC banks), decodes `grain_cmd_r`, and forwards loopback
-// inputs to `IshikaiOutput`.
-proc IshikaiParamStage {
-    adc_tick_r: chan<adc_ramp::Adc4bTick> in,
+// ISHI-KAI 5.0 V top-level proc: steps `AdcState<u32:4, true>`, resolves `AdcMode` (`00` canonical
+// defaults, `01` 4b synth, `10` 8b synth, `11` combined 8-ch loopback), steps
+// `MegaBytebeatState<24, true>` (muxing loopback pre-latch into the single 24x8-bit `pcm` register
+// for pure FF-to-FF `gclk_adc -> gclk` isolation), selects 8 DACs via `Side`, and drives
+// `r2r_dac_bank<8>` in a single flat 1-stage proc.
+pub proc MegaBytebeatIshikai {
+    en_r: chan<bool> in,
+    step_r: chan<bool> in,
+    step_mode_r: chan<bool> in,
+    t_rst_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
+    side_r: chan<u2> in,
     adc_mode_r: chan<u2> in,
     params_8b_r: chan<u32> in,
     grain_cmd_r: chan<u2> in,
-    synth_tick_s: chan<megabytebeat::SynthTick> out,
-    ctrl_s: chan<IshikaiCtrl> out,
-}
-
-impl IshikaiParamStage {
-    fn new(
-        adc_tick_r: chan<adc_ramp::Adc4bTick> in,
-        adc_mode_r: chan<u2> in,
-        params_8b_r: chan<u32> in,
-        grain_cmd_r: chan<u2> in,
-        synth_tick_s: chan<megabytebeat::SynthTick> out,
-        ctrl_s: chan<IshikaiCtrl> out,
-    ) -> Self {
-        Self { adc_tick_r, adc_mode_r, params_8b_r, grain_cmd_r, synth_tick_s, ctrl_s }
-    }
-
-    fn next(self) {
-        let (tok_a, tick) = recv(join(), self.adc_tick_r);
-        let (tok_m, adc_mode_raw) = recv(join(), self.adc_mode_r);
-        let (tok_p, params_8b) = recv(join(), self.params_8b_r);
-        let (tok_g, grain_cmd_raw) = recv(join(), self.grain_cmd_r);
-        let tok = join(tok_a, tok_m, tok_p, tok_g);
-
-        let mode = adc_mode_raw as AdcMode;
-        let use_8b = adc_mode_uses_8b(mode);
-        let is_lb = adc_mode_is_loopback(mode);
-        let sp = if use_8b {
-            bytebeat::SynthParams::from_8b(params_8b)
-        } else {
-            bytebeat::SynthParams::from_4b(tick.params)
-        };
-        let lb_quad = loopback_quad(tick.params, params_8b, use_8b);
-
-        send(
-            tok,
-            self.synth_tick_s,
-            megabytebeat::SynthTick {
-                sample_tick: tick.sample_tick,
-                params: sp,
-                grain_cmd: grain_cmd_raw as megabytebeat::GrainCmd,
-            },
-        );
-        send(tok, self.ctrl_s, IshikaiCtrl { en: tick.en, is_lb, lb_quad });
-    }
-}
-
-// ISHI-KAI back-end: owns the single 24x8-bit `pcm` frame register (muxing frame-synchronous
-// mirrored loopback before the register so `gclk_adc -> gclk` is pure FF-to-FF with zero duplicate
-// loopback FFs), selects 8 DACs via `Side`, and drives `dac::r2r_dac_bank<8>`.
-proc IshikaiOutput {
-    frame_r: chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>> in,
-    ctrl_r: chan<IshikaiCtrl> in,
-    side_r: chan<u2> in,
     pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
     dac_s: chan<u1[N_DAC]> out,
-    pcm: u8[megabytebeat::N_TRACKS_24],
+    adc: adc_ramp::AdcState<u32:4, true>,
+    state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS_24, true>,
 }
-
-impl IshikaiOutput {
-    fn new(
-        frame_r: chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>> in,
-        ctrl_r: chan<IshikaiCtrl> in,
-        side_r: chan<u2> in,
-        pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
-        dac_s: chan<u1[N_DAC]> out,
-    ) -> Self {
-        Self {
-            frame_r,
-            ctrl_r,
-            side_r,
-            pcm_s,
-            dac_s,
-            pcm: u8[megabytebeat::N_TRACKS_24]:[0, ...],
-        }
-    }
-
-    fn next(self) {
-        let pcm = read(self.pcm);
-
-        let (tok_f, frame) = recv(join(), self.frame_r);
-        let (tok_c, ctrl) = recv(join(), self.ctrl_r);
-        let (tok_s, side_raw) = recv(join(), self.side_r);
-        let tok = join(tok_f, tok_c, tok_s);
-
-        let next_frame = if ctrl.is_lb { mirror_loopback_24(ctrl.lb_quad) } else { frame.pcm };
-        let next_pcm = if frame.sample_tick { next_frame } else { pcm };
-
-        let dac_codes = select_side_dacs(pcm, side_raw as Side);
-        let dacs = dac::r2r_dac_bank<N_DAC>(ctrl.en, dac_codes);
-
-        send(tok, self.pcm_s, pcm);
-        send(tok, self.dac_s, dacs);
-        write(self.pcm, next_pcm);
-    }
-}
-
-pub proc MegaBytebeatIshikai {}
 
 impl MegaBytebeatIshikai {
     pub fn new(
@@ -238,39 +151,91 @@ impl MegaBytebeatIshikai {
         pcm_s: chan<u8[megabytebeat::N_TRACKS_24]> out,
         dac_s: chan<u1[N_DAC]> out,
     ) -> Self {
-        let (adc_tick_s, adc_tick_r) = chan<adc_ramp::Adc4bTick, u32:0>("adc_tick");
-        let (synth_tick_s, synth_tick_r) = chan<megabytebeat::SynthTick, u32:0>("synth_tick");
-        let (ctrl_s, ctrl_r) = chan<IshikaiCtrl, u32:0>("ishikai_ctrl");
-        let (frame_s, frame_r) =
-            chan<megabytebeat::SynthFrame<megabytebeat::N_TRACKS_24>, u32:0>("synth_frame");
-
-        adc_ramp::AdcRamp4b<true>::new(en_r, adc_in_r, adc_tick_s).spawn();
-        IshikaiParamStage::new(
-            adc_tick_r, adc_mode_r, params_8b_r, grain_cmd_r, synth_tick_s, ctrl_s)
-            .spawn();
-        megabytebeat::MegaBytebeatSynth<megabytebeat::N_TRACKS_24, true>::new(
-            synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s)
-            .spawn();
-        IshikaiOutput::new(frame_r, ctrl_r, side_r, pcm_s, dac_s).spawn();
-        Self {}
+        Self {
+            en_r,
+            step_r,
+            step_mode_r,
+            t_rst_r,
+            adc_in_r,
+            side_r,
+            adc_mode_r,
+            params_8b_r,
+            grain_cmd_r,
+            pcm_s,
+            dac_s,
+            adc: adc_ramp::AdcState<u32:4, true>::new(),
+            state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS_24, true>::new(),
+        }
     }
 
-    fn next(self) {}
+    fn next(self) {
+        let adc = read(self.adc);
+        let state = read(self.state);
+
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let (tok_st, step_rising) = recv(join(), self.step_r);
+        let (tok_sm, step_mode) = recv(join(), self.step_mode_r);
+        let (tok_tr, t_rst) = recv(join(), self.t_rst_r);
+        let (tok_s, side_raw) = recv(join(), self.side_r);
+        let (tok_m, adc_mode_raw) = recv(join(), self.adc_mode_r);
+        let (tok_p, params_8b) = recv(join(), self.params_8b_r);
+        let (tok_g, grain_cmd_raw) = recv(join(), self.grain_cmd_r);
+        let tok = join(tok_e, tok_a, tok_st, tok_sm, tok_tr, tok_s, tok_m, tok_p, tok_g);
+
+        let (next_adc, _, _, _) = adc.step(en, adc_in);
+        let adc_params = adc.packed_committed();
+
+        let mode = adc_mode_raw as AdcMode;
+        let is_lb = adc_mode_is_loopback(mode);
+        let tp = track_params_for_mode(mode, adc_params, params_8b);
+        let lb_frame = loopback_frame_24(loopback_oct(adc_params, params_8b));
+
+        let (next_state, pcm) = state.step_with_override(
+            tp, step_rising, step_mode, t_rst, grain_cmd_raw as megabytebeat::GrainCmd, is_lb,
+            lb_frame);
+
+        let dac_codes = select_side_dacs(pcm, side_raw as Side);
+        let dacs = dac::r2r_dac_bank<N_DAC>(en, dac_codes);
+
+        send(tok, self.pcm_s, pcm);
+        send(tok, self.dac_s, dacs);
+        write(self.adc, next_adc);
+        write(self.state, next_state);
+    }
 }
 
 #[test]
-fn ishikai_samples_8b_mode00_invariance_test() {
-    // Mode 00 (4b synth): matches `samples(t, params)` bit-for-bit across all 24 tracks regardless of `params_8b`.
+fn ishikai_samples_8b_mode00_default_test() {
+    // Mode 00 (SYNTH_DEFAULT): fixed per-track canonical DEFAULT_PARAMS_24 across all 24 tracks,
+    // independent of both 4-bit `packed_params` and 8-bit `params_8b`.
+    let t0 = u32:0x12345;
+    let got_a = samples_8b(t0, u16:0x0000, AdcMode::SYNTH_DEFAULT, u32:0x00_00_00_00);
+    let got_b = samples_8b(t0, u16:0xffff, AdcMode::SYNTH_DEFAULT, u32:0xff_aa_55_12);
+    assert_eq(got_a, got_b);
+    for (i, _): (u32, ()) in u32:0..megabytebeat::N_TRACKS_24 {
+        let exp = megabytebeat::samples<megabytebeat::N_TRACKS_24>(t0, bytebeat::DEFAULT_PARAMS_24[i])[i];
+        assert_eq(got_a[i], exp);
+    }(());
+    assert_eq(adc_mode_uses_8b(AdcMode::SYNTH_DEFAULT), false);
+    assert_eq(adc_mode_is_loopback(AdcMode::SYNTH_DEFAULT), false);
+}
+
+#[test]
+fn ishikai_samples_8b_mode01_4b_invariance_test() {
+    // Mode 01 (4b synth): matches `samples(t, params)` bit-for-bit across all 24 tracks regardless of `params_8b`.
     let t0 = u32:0x12345;
     let p4 = u16:0x0a2a;
     let base = megabytebeat::samples<megabytebeat::N_TRACKS_24>(t0, p4);
     assert_eq(samples_8b(t0, p4, AdcMode::SYNTH_4B, u32:0x00_00_00_00), base);
     assert_eq(samples_8b(t0, p4, AdcMode::SYNTH_4B, u32:0xff_aa_55_12), base);
+    assert_eq(adc_mode_uses_8b(AdcMode::SYNTH_4B), false);
+    assert_eq(adc_mode_is_loopback(AdcMode::SYNTH_4B), false);
 }
 
 #[test]
-fn ishikai_samples_8b_mode01_synth_test() {
-    // Mode 01 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks,
+fn ishikai_samples_8b_mode10_8b_synth_test() {
+    // Mode 10 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks,
     // targeted top 4 bits (`p[4+:u4]`, 0..15) on shift inputs of the 13 overflow/silenced tracks (M-13),
     // and top 5 bits (`p[3+:u5]`, 0..31) on all unaffected tracks & non-shift multipliers.
     let t = u32:0x123456;
@@ -307,24 +272,20 @@ fn ishikai_samples_8b_mode01_synth_test() {
     // Divide-by-zero safety on T1 when p0 = 0 (m0 clamped to 1).
     let s_zero = samples_8b(t, u16:0x0000, AdcMode::SYNTH_8B, u32:0x00_00_00_00);
     assert_eq(s_zero[1], bytebeat::FractalTrees::eval(t, u8:0, u9:2));
+    assert_eq(adc_mode_uses_8b(AdcMode::SYNTH_8B), true);
+    assert_eq(adc_mode_is_loopback(AdcMode::SYNTH_8B), false);
 }
 
 #[test]
-fn ishikai_samples_8b_mode10_4b_loopback_test() {
-    let got = samples_8b(u32:0x12345, u16:0xf951, AdcMode::LOOPBACK_4B, u32:0xff_aa_55_12);
+fn ishikai_samples_8b_mode11_combined_loopback_test() {
+    // Mode 11 (LOOPBACK): combined 8-ch loopback [adc4[0..3]<<4, adc8[0..3]] across Side A DACs.
+    let got = samples_8b(u32:0x12345, u16:0xf951, AdcMode::LOOPBACK, u32:0xff_fe_80_01);
     assert_eq(
         got,
-        u8[24]:[u8:0x10, u8:0x50, u8:0x90, u8:0xf0, u8:0x10, u8:0x50, u8:0x90, u8:0xf0, u8:0, ...],
+        u8[24]:[u8:0x10, u8:0x50, u8:0x90, u8:0xf0, u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0, ...],
     );
-}
-
-#[test]
-fn ishikai_samples_8b_mode11_8b_loopback_test() {
-    let got = samples_8b(u32:0x12345, u16:0xffff, AdcMode::LOOPBACK_8B, u32:0xff_fe_80_01);
-    assert_eq(
-        got,
-        u8[24]:[u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0, ...],
-    );
+    assert_eq(adc_mode_uses_8b(AdcMode::LOOPBACK), true);
+    assert_eq(adc_mode_is_loopback(AdcMode::LOOPBACK), true);
 }
 
 #[test]
@@ -590,7 +551,8 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
         let p8_lb = u32:0x81_7f_ff_00;  // p0=0x00, p1=0xff, p2=0x7f, p3=0x81
         let p8_syn = u32:0x34_a0_78_2a;
 
-        // 1. Advance 20 ticks (frames 0..4; knobs [5, 1, 3, 2] -> 0x2315 latch on tick 16, sampled at t=4).
+        // 1. Advance 20 ticks (frames 0..4; knobs [5, 1, 3, 2] -> 0x2315 latch on tick 16, sampled at t=4
+        //    under SYNTH_DEFAULT so frame 4 holds canonical DEFAULT_PARAMS_24 ignoring both ADC banks).
         let tok = for (i, tok): (u32, token) in u32:0..u32:20 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
@@ -598,7 +560,7 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
             let tok = send(tok, self.side_s, (i & u32:3) as u2);
-            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_DEFAULT as u2);
             let tok = send(tok, self.params_8b_s, p8_lb);
             let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
             let (tok, _) = recv(tok, self.pcm_r);
@@ -606,8 +568,8 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             tok
         }(join());
 
-        // 2. Frame 4 (mode 00 baseline): check all 4 Side banks; queue mode 01 for frame 5 (t=5).
-        let exp_m0 = megabytebeat::samples<u32:24>(u32:4, u16:0x2315);
+        // 2. Frame 4 (mode 00 SYNTH_DEFAULT): check all 4 Side banks; queue mode 01 (SYNTH_4B) for frame 5 (t=5).
+        let exp_m0 = samples_8b(u32:4, u16:0x2315, AdcMode::SYNTH_DEFAULT, p8_lb);
         let tok = for (s, tok): (u32, token) in u32:0..u32:4 {
             let side_val = s as u2;
             let tok = send(tok, self.en_s, true);
@@ -616,7 +578,7 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
             let tok = send(tok, self.side_s, side_val);
-            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_8B as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
             let tok = send(tok, self.params_8b_s, p8_syn);
             let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
             let (tok, got_pcm) = recv(tok, self.pcm_r);
@@ -629,8 +591,8 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             tok
         }(tok);
 
-        // 3. Frame 5 (mode 01 8-bit synth); queue mode 10 (4b mirrored loopback) for frame 6.
-        let exp_m1 = samples_8b(u32:5, u16:0x2315, AdcMode::SYNTH_8B, p8_syn);
+        // 3. Frame 5 (mode 01 SYNTH_4B); queue mode 10 (SYNTH_8B) for frame 6.
+        let exp_m1 = samples_8b(u32:5, u16:0x2315, AdcMode::SYNTH_4B, p8_syn);
         let tok = for (i, tok): (u32, token) in u32:0..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
@@ -638,7 +600,7 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
             let tok = send(tok, self.side_s, Side::SIDE_A as u2);
-            let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK_4B as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_8B as u2);
             let tok = send(tok, self.params_8b_s, p8_syn);
             let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
             let (tok, got_pcm) = recv(tok, self.pcm_r);
@@ -647,8 +609,8 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             tok
         }(tok);
 
-        // 4. Frame 6 (mode 10 4-bit mirrored loopback); queue mode 11 (8b mirrored loopback) for frame 7.
-        let exp_m2 = samples_8b(u32:6, u16:0x2315, AdcMode::LOOPBACK_4B, p8_syn);
+        // 4. Frame 6 (mode 10 SYNTH_8B); queue mode 11 (combined 8-ch LOOPBACK) for frame 7.
+        let exp_m2 = samples_8b(u32:6, u16:0x2315, AdcMode::SYNTH_8B, p8_syn);
         let tok = for (i, tok): (u32, token) in u32:0..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
@@ -656,7 +618,7 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
             let tok = send(tok, self.side_s, Side::SIDE_A as u2);
-            let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK_8B as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK as u2);
             let tok = send(tok, self.params_8b_s, p8_lb);
             let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
             let (tok, got_pcm) = recv(tok, self.pcm_r);
@@ -665,23 +627,24 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
             tok
         }(tok);
 
-        // 5. Frame 7 (mode 11 8b mirrored loopback): [0x00, 0xff, 0x7f, 0x81] x2 -> MSBs [0, 1, 0, 1] x2.
+        // 5. Frame 7 (mode 11 combined 8-ch LOOPBACK):
+        //    [0x50, 0x10, 0x30, 0x20, 0x00, 0xff, 0x7f, 0x81] -> MSBs [0, 0, 0, 0, 0, 1, 0, 1].
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
         let tok = send(tok, self.side_s, Side::SIDE_A as u2);
-        let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK_8B as u2);
+        let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK as u2);
         let tok = send(tok, self.params_8b_s, p8_lb);
         let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
         let (tok, got_lb) = recv(tok, self.pcm_r);
         let (tok, got_dac_lb) = recv(tok, self.dac_r);
         assert_eq(
             got_lb,
-            u8[24]:[u8:0x00, u8:0xff, u8:0x7f, u8:0x81, u8:0x00, u8:0xff, u8:0x7f, u8:0x81, u8:0, ...],
+            u8[24]:[u8:0x50, u8:0x10, u8:0x30, u8:0x20, u8:0x00, u8:0xff, u8:0x7f, u8:0x81, u8:0, ...],
         );
-        assert_eq(got_dac_lb, u1[8]:[0, 1, 0, 1, 0, 1, 0, 1]);
+        assert_eq(got_dac_lb, u1[8]:[0, 0, 0, 0, 0, 1, 0, 1]);
 
         // 6. Standby `en = false` clamps all 8 DACs to 0.
         let tok = send(tok, self.en_s, false);
@@ -690,7 +653,7 @@ impl MegaBytebeatIshikaiSidesAndAdc8bTest {
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
         let tok = send(tok, self.side_s, Side::SIDE_A as u2);
-        let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK_8B as u2);
+        let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK as u2);
         let tok = send(tok, self.params_8b_s, p8_lb);
         let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
         let (tok, _) = recv(tok, self.pcm_r);
@@ -751,8 +714,8 @@ impl MegaBytebeat4bHysteresisProcTest {
     }
 
     fn next(self) {
-        // Use mode 10 (4-bit ADC -> DAC mirrored loopback: [a<<4, b<<4, c<<4, d<<4] x2) to observe
-        // 4-bit ADC hysteresis directly on `pcm_r`:
+        // Use mode 11 (combined 8-ch ADC -> DAC loopback: [adc4[0..3]<<4, adc8[0..3]]) to observe
+        // 4-bit ADC hysteresis directly on `pcm_r[0..3]`:
         //   Sweep 1 (ticks  0..15): [0, 1, 14, 15] -> cold-start commits [0, 1, 14, 15] at tick 16, sampled tick 19.
         //   Sweep 2 (ticks 16..31): [1, 0, 15, 14] -> ch0 holds 0, ch1 snaps 0, ch2 snaps 15, ch3 holds 15 at tick 32.
         //   Sweep 3 (ticks 32..47): [0, 1, 14, 15] -> dither suppressed: stays [0, 0, 15, 15] at tick 48.
@@ -781,7 +744,7 @@ impl MegaBytebeat4bHysteresisProcTest {
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, cv);
             let tok = send(tok, self.side_s, Side::SIDE_A as u2);
-            let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK_4B as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::LOOPBACK as u2);
             let tok = send(tok, self.params_8b_s, u32:0);
             let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
             let (tok, got_pcm) = recv(tok, self.pcm_r);

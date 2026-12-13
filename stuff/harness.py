@@ -10,7 +10,12 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
-from bytebeat.formulas import GRAIN_SEL_DEFAULT, advance_grain, eval_tracks_24
+from bytebeat.formulas import (
+    GRAIN_SEL_DEFAULT,
+    advance_grain,
+    eval_tracks_24,
+    eval_tracks_24_defaults,
+)
 from stuff.analog_model import R2RAdcModel, R2RDacModel
 from stuff.runner import (
     INIT_PARAMS,
@@ -181,6 +186,10 @@ class TransportHarness:
         self._grain_down_prev = False
         self._side_ff0 = 0
         self._side_ff1 = 0
+        self._sync_arm_cnt = 0
+        self._adc_mode_val = self._init_adc_mode
+        self._adc_mode_ff0 = 0
+        self._adc_mode_ff1 = 0
         self.seen_grains: set[int] = set()
 
     def reset_golden_state(self) -> None:
@@ -199,6 +208,8 @@ class TransportHarness:
         self._grain_up_ff0 = self._grain_up_ff1 = self._grain_up_prev = False
         self._grain_down_ff0 = self._grain_down_ff1 = self._grain_down_prev = False
         self._side_ff0 = self._side_ff1 = 0
+        self._sync_arm_cnt = 0
+        self._adc_mode_ff0 = self._adc_mode_ff1 = 0
         self.seen_grains.clear()
 
     async def __aenter__(self) -> TransportHarness:
@@ -232,7 +243,8 @@ class TransportHarness:
         self.adc8.set_codes(list(params_8b))
 
     def set_adc_mode(self, mode: int) -> None:
-        self.dut.adc_mode.value = mode & 0x3
+        self._adc_mode_val = mode & 0x3
+        self.dut.adc_mode.value = self._adc_mode_val
 
     async def run_ticks(
         self,
@@ -299,7 +311,8 @@ class TransportHarness:
 
             await RisingEdge(self.adapter.core_clk)
 
-            step_rising = self._step_ff1 and not self._step_prev
+            sync_armed = self.variant.name != "ishikai" or self._sync_arm_cnt == 3
+            step_rising = self._step_ff1 and not self._step_prev and sync_armed
             step_mode_now = self._mode_ff1
             t_rst_now = self._trst_ff1
 
@@ -310,11 +323,16 @@ class TransportHarness:
 
             sample_tick = (self.tick % 4) == 3
             if sample_tick:
-                self._held_pcm = eval_tracks_24(self.t, *self._active_params)
+                if self.variant.name == "ishikai" and self._adc_mode_ff1 == 0b00:
+                    self._held_pcm = eval_tracks_24_defaults(self.t)
+                else:
+                    self._held_pcm = eval_tracks_24(self.t, *self._active_params)
 
             if self.variant.name == "ishikai":
-                grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev
-                grain_down_rising = self._grain_down_ff1 and not self._grain_down_prev
+                grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev and sync_armed
+                grain_down_rising = (
+                    self._grain_down_ff1 and not self._grain_down_prev and sync_armed
+                )
                 grain_both_high = self._grain_up_ff1 and self._grain_down_ff1
                 self.grain_base, self.grain_off, self.grain_sel = advance_grain(
                     self.grain_base,
@@ -353,6 +371,10 @@ class TransportHarness:
             self._grain_down_ff0 = grain_down
             self._side_ff1 = self._side_ff0
             self._side_ff0 = side & 0x3
+            if self._sync_arm_cnt < 3:
+                self._sync_arm_cnt += 1
+            self._adc_mode_ff1 = self._adc_mode_ff0
+            self._adc_mode_ff0 = self._adc_mode_val
             self.tick += 1
 
             await FallingEdge(self.dut.clk)

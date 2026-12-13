@@ -513,3 +513,405 @@ def test_target_min_dffs_floors_and_sec_param_override(tmp_path: Path) -> None:
     assert res.equivalent is True
     assert res.total_outputs == 3
     assert res.proven_outputs == 3
+
+    res_sre = formal.verify_rtl_sec(
+        [rtl],
+        "input_sync",
+        pdk,
+        params=[("PULSE_STRETCH", "1"), ("SUPPRESS_RESET_EDGE", "1")],
+        reset_ports=[("rst", True)],
+        reset_cycles=2,
+    )
+    assert res_sre.equivalent is True
+    assert res_sre.total_outputs == 3
+    assert res_sre.proven_outputs == 3
+
+
+def test_elaborate_rtl_with_slang_lowers_priority_sel_and_cse_indexed_arrays(
+    tmp_path: Path,
+) -> None:
+    """Verify ``elaborate_rtl_with_slang`` lowers XLS priority_sel and wire-indexed reg arrays."""
+    rtl = tmp_path / "arr_cse.sv"
+    rtl.write_text(
+        """\
+module arr_cse(input wire clk, input wire [1:0] sel, input wire [7:0] d, output wire [7:0] y);
+  function automatic [7:0] priority_sel_8b_2way (input reg [1:0] sel, input reg [7:0] case0, input reg [7:0] case1, input reg [7:0] default_value);
+    begin
+      unique casez (sel)
+        2'b?1: priority_sel_8b_2way = case0;
+        2'b10: priority_sel_8b_2way = case1;
+        2'b00: priority_sel_8b_2way = default_value;
+        default: priority_sel_8b_2way = 'X;
+      endcase
+    end
+  endfunction
+  reg [7:0] ____pcm[0:3];
+  wire [1:0] idx_cse = 2'h2;
+  always @(posedge clk) begin
+    ____pcm[0] <= d;
+    ____pcm[1] <= ____pcm[0];
+    ____pcm[idx_cse] <= ____pcm[1];
+    ____pcm[3] <= ____pcm[idx_cse];
+  end
+  assign y = priority_sel_8b_2way(sel, ____pcm[idx_cse], ____pcm[3], ____pcm[0]);
+endmodule
+"""
+    )
+    staged = formal.elaborate_rtl_with_slang([rtl], "arr_cse", tmp_path / "arr_cse.slang.v")
+    assert len(staged) == 1
+    out_text = staged[0].read_text()
+    assert "unique casez" not in out_text
+    assert "priority_sel_8b_2way" not in out_text
+    assert "reg [7:0] ____pcm[0:3]" not in out_text
+
+
+def test_rtl_sec_xls_priority_sel_equiv_and_nonvacuous(tmp_path: Path) -> None:
+    pdk, _ = _write_mock_libs(tmp_path)
+    rtl = tmp_path / "psel_seq.sv"
+    rtl.write_text(
+        """\
+module psel_seq (
+  input wire clk,
+  input wire reset,
+  input wire [2:0] sel,
+  input wire [2:0] a,
+  input wire [2:0] b,
+  input wire [2:0] c,
+  input wire [2:0] d,
+  output reg [2:0] q
+);
+  function automatic [2:0] priority_sel_3b_3way (input reg [2:0] sel, input reg [2:0] case0, input reg [2:0] case1, input reg [2:0] case2, input reg [2:0] default_value);
+    begin
+      unique casez (sel)
+        3'b??1: begin
+          priority_sel_3b_3way = case0;
+        end
+        3'b?10: begin
+          priority_sel_3b_3way = case1;
+        end
+        3'b100: begin
+          priority_sel_3b_3way = case2;
+        end
+        3'b000: begin
+          priority_sel_3b_3way = default_value;
+        end
+        default: begin
+          // Propagate X
+          priority_sel_3b_3way = 'X;
+        end
+      endcase
+    end
+  endfunction
+  wire [2:0] nxt = priority_sel_3b_3way(sel, a, b, c, d);
+  always @(posedge clk) begin
+    if (reset) q <= 3'd0;
+    else q <= nxt;
+  end
+endmodule
+"""
+    )
+    nl = formal.synthesize_for_sec([rtl], "psel_seq", pdk, tmp_path / "psel_seq.nl.v")
+    res_ok = formal.verify_rtl_sec(
+        [rtl],
+        "psel_seq",
+        pdk,
+        gate_netlist=nl,
+        reset_ports=[("reset", True)],
+        reset_cycles=2,
+        slang_prep=True,
+    )
+    assert res_ok.equivalent is True
+    assert res_ok.proven_outputs == 3
+    assert res_ok.total_outputs == 3
+
+    # Non-vacuity: mutate one gate in the synthesized netlist.
+    nl_text = nl.read_text()
+    bad_nl = tmp_path / "psel_seq_bad.nl.v"
+    for src_cell, dst_cell in (
+        ("__and2_1", "__or2_1"),
+        ("__nand2_1", "__nor2_1"),
+        ("__nor2_1", "__nand2_1"),
+        ("__or2_1", "__and2_1"),
+        ("__inv_1", "__buf_1"),
+    ):
+        if src_cell in nl_text:
+            bad_nl.write_text(nl_text.replace(src_cell, dst_cell, 1))
+            break
+    assert bad_nl.exists() and bad_nl.read_text() != nl_text
+    res_bad = formal.verify_rtl_sec(
+        [rtl],
+        "psel_seq",
+        pdk,
+        gate_netlist=bad_nl,
+        reset_ports=[("reset", True)],
+        reset_cycles=2,
+        slang_prep=True,
+    )
+    assert res_bad.equivalent is False
+    assert res_bad.status == "DIFFERENT"
+
+
+def test_rtl_sec_gate_netlist_pnl_pg_stripping(tmp_path: Path) -> None:
+    """Verify `--gate-netlist` SEC strips PG pins and physical cells from post-PnR `.pnl.v`."""
+    pdk, _ = _write_mock_libs(tmp_path)
+    rtl = tmp_path / "sync_bit.v"
+    rtl.write_text(
+        """\
+module sync_bit (input wire clk, input wire rst, input wire d, output reg q);
+  always @(posedge clk) begin
+    if (rst) q <= 1'b0;
+    else q <= d;
+  end
+endmodule
+"""
+    )
+    pnl = tmp_path / "sync_bit.pnl.v"
+    pnl.write_text(
+        """\
+module sync_bit (
+  inout VDD_BB,
+  inout VSS,
+  input clk,
+  input rst,
+  input d,
+  output q
+);
+  wire rst_n, d_gated;
+  gf180mcu_fd_sc_mcu7t5v0__inv_1 u_inv (.I(rst), .ZN(rst_n), .VDD(VDD_BB), .VSS(VSS));
+  gf180mcu_fd_sc_mcu7t5v0__and2_1 u_and (.A1(d), .A2(rst_n), .Z(d_gated), .VDD(VDD_BB), .VSS(VSS));
+  gf180mcu_fd_sc_mcu7t5v0__dffq_1 u_ff (.CLK(clk), .D(d_gated), .Q(q), .VDD(VDD_BB), .VSS(VSS));
+  gf180mcu_fd_sc_mcu7t5v0__fill_1 u_fill (.VDD(VDD_BB), .VSS(VSS));
+endmodule
+"""
+    )
+    res_ok = formal.verify_rtl_sec(
+        [rtl],
+        "sync_bit",
+        pdk,
+        gate_netlist=pnl,
+        reset_ports=[("rst", True)],
+        reset_cycles=2,
+    )
+    assert res_ok.equivalent is True
+    assert res_ok.proven_outputs == 1
+    assert res_ok.total_outputs == 1
+
+    pnl_bad = tmp_path / "sync_bit_bad.pnl.v"
+    pnl_bad.write_text(pnl.read_text().replace("__and2_1 u_and", "__or2_1 u_and"))
+    res_bad = formal.verify_rtl_sec(
+        [rtl],
+        "sync_bit",
+        pdk,
+        gate_netlist=pnl_bad,
+        reset_ports=[("rst", True)],
+        reset_cycles=2,
+    )
+    assert res_bad.equivalent is False
+    assert res_bad.status == "DIFFERENT"
+
+
+def test_rtl_sec_dff_aligned_with_boundaries_and_nonvacuous(tmp_path: Path) -> None:
+    """Verify DFF-aligned RTL-to-Gate induction on XLS-style reg-array FSM + analog boundary."""
+    pdk, mac = _write_mock_libs(tmp_path)
+    stub = tmp_path / "sc_adc_ramp_1ch_4b.v"
+    stub.write_text(
+        """\
+(* blackbox, keep *)
+module sc_adc_ramp_1ch_4b (
+  input wire [3:0] step,
+  input wire adc_in,
+  output wire cmp
+);
+endmodule
+"""
+    )
+    rtl = tmp_path / "mini_ramp.v"
+    rtl.write_text(
+        """\
+module mini_ramp (
+  input wire clk,
+  input wire reset,
+  input wire en,
+  input wire adc_in,
+  output wire [7:0] packed_out
+);
+  function automatic [3:0] priority_sel_4b_2way (input reg [1:0] sel, input reg [3:0] case0, input reg [3:0] case1, input reg [3:0] default_value);
+    begin
+      casez (sel)
+        2'b?1: begin
+          priority_sel_4b_2way = case0;
+        end
+        2'b10: begin
+          priority_sel_4b_2way = case1;
+        end
+        2'b00: begin
+          priority_sel_4b_2way = default_value;
+        end
+        default: begin
+          // Propagate X
+          priority_sel_4b_2way = 4'dx;
+        end
+      endcase
+    end
+  endfunction
+  reg [3:0] cnt;
+  reg [3:0] vals[0:1];
+  wire cmp_w;
+  wire [3:0] step_eff = en ? cnt : 4'hf;
+  sc_adc_ramp_1ch_4b u_adc0 (.step(step_eff), .adc_in(adc_in), .cmp(cmp_w));
+  wire [3:0] nxt0 = priority_sel_4b_2way({cmp_w, !en}, 4'h0, cnt, vals[0]);
+  wire [3:0] nxt1 = en ? vals[0] : 4'h0;
+  always @(posedge clk) begin
+    if (reset) begin
+      cnt <= 4'h0;
+      vals[0] <= 4'h0;
+      vals[1] <= 4'h0;
+    end else begin
+      cnt <= en ? (cnt + 4'h1) : 4'h0;
+      vals[0] <= nxt0;
+      vals[1] <= nxt1;
+    end
+  end
+  assign packed_out = {vals[1], vals[0]};
+endmodule
+"""
+    )
+    nl = formal.synthesize_for_sec([stub, rtl], "mini_ramp", pdk, tmp_path / "mini_ramp.nl.v")
+    res_ok = formal.verify_rtl_sec(
+        [stub, rtl],
+        "mini_ramp",
+        pdk,
+        gate_netlist=nl,
+        macro_libs=[mac],
+        dff_aligned=True,
+    )
+    assert res_ok.equivalent is True
+    assert res_ok.method == "dff-lec"
+    assert res_ok.dff_count == 12
+    assert res_ok.boundary_count == 1
+    assert res_ok.proven_outputs == 8
+    assert res_ok.total_outputs == 8
+
+    # Non-vacuity: mutate one gate -> MUST fail DIFFERENT.
+    nl_text = nl.read_text()
+    bad_nl = tmp_path / "mini_ramp_bad.nl.v"
+    for src_cell, dst_cell in (
+        ("__and2_1", "__or2_1"),
+        ("__nand2_1", "__nor2_1"),
+        ("__nor2_1", "__nand2_1"),
+        ("__xor2_1", "__and2_1"),
+    ):
+        if src_cell in nl_text:
+            bad_nl.write_text(nl_text.replace(src_cell, dst_cell, 1))
+            break
+    assert bad_nl.exists() and bad_nl.read_text() != nl_text
+    res_bad = formal.verify_rtl_sec(
+        [stub, rtl],
+        "mini_ramp",
+        pdk,
+        gate_netlist=bad_nl,
+        macro_libs=[mac],
+        dff_aligned=True,
+    )
+    assert res_bad.equivalent is False
+    assert res_bad.status == "DIFFERENT"
+
+    # Safety guard: naja_dffsr (reset-pin FF inferred by Slang->Naja) must be rejected in dff_aligned mode.
+    dffsr_rtl = tmp_path / "dffsr_ff.v"
+    dffsr_rtl.write_text(
+        "module dffsr_ff(input wire clk, input wire rst, input wire d, output reg q);\n"
+        "  always @(posedge clk) if (rst) q <= 1'b0; else q <= d;\n"
+        "endmodule\n"
+    )
+    with pytest.raises(ValueError, match="unsupported sequential primitives"):
+        formal.verify_rtl_sec([dffsr_rtl], "dffsr_ff", pdk, slang_prep=False, dff_aligned=True)
+
+
+def test_cli_sec_dff_aligned_and_ir_equiv(tmp_path: Path) -> None:
+    pdk, _ = _write_mock_libs(tmp_path)
+    rtl = tmp_path / "cnt4.v"
+    rtl.write_text(
+        """\
+module cnt4(input wire clk, input wire rst, output reg [3:0] q);
+  always @(posedge clk) begin
+    q <= rst ? 4'd0 : (q + 4'd1);
+  end
+endmodule
+"""
+    )
+    summary = tmp_path / "summary.md"
+    rc = formal.main(
+        [
+            "sec",
+            "--top",
+            "cnt4",
+            "--rtl",
+            str(rtl),
+            "--pdk-lib",
+            str(pdk),
+            "--dff-aligned",
+            "--summary-file",
+            str(summary),
+        ]
+    )
+    assert rc == 0
+    assert "DFF-aligned induction" in summary.read_text()
+    assert "EQUIVALENT" in summary.read_text()
+
+    # Exercise ir-equiv CLI against a fake check_ir_equivalence_main binary.
+    fake_bin = tmp_path / "check_ir_equivalence_main"
+    fake_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if any('bad.ir' in a for a in args):\n"
+        "    print('Not equivalent')\n"
+        "    sys.exit(255)\n"
+        "print('Verified equivalent')\n"
+        "sys.exit(0)\n"
+    )
+    fake_bin.chmod(0o755)
+    ir_a = tmp_path / "a.ir"
+    ir_b = tmp_path / "b.ir"
+    ir_bad = tmp_path / "bad.ir"
+    ir_a.write_text("package p\n")
+    ir_b.write_text("package p\n")
+    ir_bad.write_text("package p\n")
+
+    rc_ir_ok = formal.main(
+        [
+            "ir-equiv",
+            "--ref",
+            str(ir_a),
+            "--impl",
+            str(ir_b),
+            "--top",
+            "__p__top",
+            "--activation-count",
+            "5",
+            "--xls-dir",
+            str(tmp_path),
+            "--summary-file",
+            str(summary),
+        ]
+    )
+    assert rc_ir_ok == 0
+    assert (
+        "XLS IR Equivalence (`__p__top`)" in summary.read_text()
+        or "XLS IR Equivalence (__p__top)" in summary.read_text()
+    )
+
+    rc_ir_bad = formal.main(
+        [
+            "ir-equiv",
+            "--ref",
+            str(ir_a),
+            "--impl",
+            str(ir_bad),
+            "--top",
+            "__p__top",
+            "--xls-dir",
+            str(tmp_path),
+        ]
+    )
+    assert rc_ir_bad == 1

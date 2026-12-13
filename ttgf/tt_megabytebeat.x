@@ -1,16 +1,15 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// Tiny Tapeout TTGF26c top-level specialization composed from target-agnostic child procs:
-//   - `adc_ramp::AdcRamp4b<false>`: 4x 4-bit ramp ADCs (raw, 0 hyst FFs) + 8 kHz `sample_tick`
-//   - `TtParamStage`: TT Mode 5 preset (`0x0a2a`) bypass with live background ADC sweep
-//   - `megabytebeat::MegaBytebeatCore<5, false>`: 5-track bytebeat synthesizer + fixed-256 transport
-//   - `TtOutput`: 2 muxed 8-bit R-2R DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF
+// Tiny Tapeout TTGF26c top-level specialization composed from target-agnostic building blocks:
+//   - `adc_ramp::AdcState<u32:4, false>`: 4x 4-bit ramp ADCs (raw, 0 hyst FFs)
+//   - `MegaBytebeatTT`: Mode 5 preset (`0x0a2a`) bypass with live background ADC sweep +
+//     `megabytebeat::MegaBytebeatState<5, false>` (`/4` 8 kHz strobe + 5-track bytebeat + fixed-256
+//     transport) + 2 muxed 8-bit R-2R DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF
 //     characterization modes on `dac0_sel` (`ui_in[4:2]`) codes 5 (preset), 6 (DAC char),
 //     7 (ADC + loopback)
 //
-// Zero dead channels, zero ISHI-KAI-specific plumbing; internal channels use `chan<T, u32:0>`
-// cut-through wrappers (`stuff/xls_fifo_wrapper.v`) for single-cycle 1-stage pipelining.
+// Single flat 1-stage proc with zero dead channels and zero internal FIFO wrappers.
 
 #![feature(explicit_state_access)]
 
@@ -19,130 +18,24 @@ import bytebeat;
 import dac;
 import megabytebeat;
 
-// Control bundle forwarded from `TtParamStage` to `TtOutput`.
-struct TtCtrl {
-    en: bool,
-    params: u16,
-    dac_sel: megabytebeat::TrackSel[2],
-}
-
-// TT front-end (no user state; synthesizes 1 XLS diamond-channel `already_done_reg` FF
-// synchronously reset to 0): applies Mode 5 preset override (`0x0a2a`) while preserving live
-// ADC updates in `AdcRamp4b` so switching back to Modes 0..4 immediately restores live knobs.
-proc TtParamStage {
-    adc_tick_r: chan<adc_ramp::Adc4bTick> in,
+// Tiny Tapeout GF26c top-level proc: steps `AdcState<u32:4, false>`, applies Mode 5 preset
+// override (`0x0a2a`), steps `MegaBytebeatState<5, false>`, and drives Modes 0..7, 2x R-2R DACs,
+// `uo_s`, and `uio_s`.
+pub proc MegaBytebeatTT {
+    en_r: chan<bool> in,
+    step_r: chan<bool> in,
+    step_mode_r: chan<bool> in,
+    t_rst_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
     dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
-    synth_tick_s: chan<megabytebeat::SynthTick> out,
-    ctrl_s: chan<TtCtrl> out,
-}
-
-impl TtParamStage {
-    fn new(
-        adc_tick_r: chan<adc_ramp::Adc4bTick> in,
-        dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
-        synth_tick_s: chan<megabytebeat::SynthTick> out,
-        ctrl_s: chan<TtCtrl> out,
-    ) -> Self {
-        Self { adc_tick_r, dac_sel_r, synth_tick_s, ctrl_s }
-    }
-
-    fn next(self) {
-        let (tok_a, tick) = recv(join(), self.adc_tick_r);
-        let (tok_d, dac_sel) = recv(join(), self.dac_sel_r);
-        let tok = join(tok_a, tok_d);
-
-        let params_eff = match dac_sel[0] {
-            u3:5 => adc_ramp::DEFAULT_PARAMS_4B,
-            _ => tick.params,
-        };
-        let st = megabytebeat::SynthTick {
-            sample_tick: tick.sample_tick,
-            params: bytebeat::SynthParams::from_4b(params_eff),
-            grain_cmd: megabytebeat::GrainCmd::HOLD,
-        };
-        send(tok, self.synth_tick_s, st);
-        send(tok, self.ctrl_s, TtCtrl { en: tick.en, params: tick.params, dac_sel });
-    }
-}
-
-// Stateless 0-FF TT back-end: per-DAC track mux + Modes 5/6/7 + 2x R-2R DACs + `uo_s`/`uio_s`.
-proc TtOutput {
-    pcm_r: chan<u8[megabytebeat::N_TRACKS]> in,
-    ctrl_r: chan<TtCtrl> in,
     dac_ext_r: chan<u8> in,
     pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
     dac_s: chan<u1[2]> out,
     uo_s: chan<u8> out,
     uio_s: chan<u8> out,
+    adc: adc_ramp::AdcState<u32:4, false>,
+    state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>,
 }
-
-impl TtOutput {
-    fn new(
-        pcm_r: chan<u8[megabytebeat::N_TRACKS]> in,
-        ctrl_r: chan<TtCtrl> in,
-        dac_ext_r: chan<u8> in,
-        pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
-        dac_s: chan<u1[2]> out,
-        uo_s: chan<u8> out,
-        uio_s: chan<u8> out,
-    ) -> Self {
-        Self { pcm_r, ctrl_r, dac_ext_r, pcm_s, dac_s, uo_s, uio_s }
-    }
-
-    fn next(self) {
-        let (tok_p, pcm) = recv(join(), self.pcm_r);
-        let (tok_c, ctrl) = recv(join(), self.ctrl_r);
-        let (tok_x, dac_ext) = recv(join(), self.dac_ext_r);
-        let tok = join(tok_p, tok_c, tok_x);
-
-        let sel0 = ctrl.dac_sel[0];
-        let sel1 = ctrl.dac_sel[1];
-        let preset_track = if (sel1 as u32) < megabytebeat::N_TRACKS { sel1 } else { u3:0 };
-        let adc_nibbles = u4[4]:[
-            ctrl.params[0+:u4],
-            ctrl.params[4+:u4],
-            ctrl.params[8+:u4],
-            ctrl.params[12+:u4],
-        ];
-        let adc_bank = sel1[0+:u1];
-
-        let dac_codes = for (i, acc): (u32, u8[2]) in u32:0..u32:2 {
-            let code = match sel0 {
-                // Mode 5: ADC-bypass preset playback on selected dac1_sel track.
-                u3:5 => pcm[preset_track],
-                // Mode 6: uio_in drives both DAC0 & DAC1 directly.
-                u3:6 => dac_ext,
-                // Mode 7: ADC->DAC loopback (ui[5]=0 -> adc[0,1]; ui[5]=1 -> adc[2,3]).
-                u3:7 => adc_nibbles[adc_bank ++ (i as u1)] ++ u4:0,
-                // Modes 0..4: per-DAC track mux with out-of-range fallback to channel index.
-                _ => {
-                    let sel_i = ctrl.dac_sel[i] as u32;
-                    let idx = if sel_i < megabytebeat::N_TRACKS { sel_i } else { i };
-                    pcm[idx as megabytebeat::TrackSel]
-                },
-            };
-            update(acc, i, code)
-        }(u8[2]:[0, ...]);
-        let dacs = dac::r2r_dac_bank<u32:2>(ctrl.en, dac_codes);
-
-        // Digital outputs (clamped to 0 when !en):
-        //   - Modes 0..6: uo_s = dac_codes[0] (raw 8-bit PCM in 0..5, dac_ext echo in 6), uio_s = 0
-        //   - Mode 7:     uo_s = {b, a} (`params[7:0]`), uio_s = {d, c} (`params[15:8]`)
-        let (uo_raw, uio_raw) = match sel0 {
-            u3:7 => (ctrl.params[0+:u8], ctrl.params[8+:u8]),
-            _ => (dac_codes[0], u8:0),
-        };
-        let uo_out = if ctrl.en { uo_raw } else { u8:0 };
-        let uio_out = if ctrl.en { uio_raw } else { u8:0 };
-
-        send(tok, self.pcm_s, pcm);
-        send(tok, self.dac_s, dacs);
-        send(tok, self.uo_s, uo_out);
-        send(tok, self.uio_s, uio_out);
-    }
-}
-
-pub proc MegaBytebeatTT {}
 
 impl MegaBytebeatTT {
     pub fn new(
@@ -158,21 +51,94 @@ impl MegaBytebeatTT {
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
-        let (adc_tick_s, adc_tick_r) = chan<adc_ramp::Adc4bTick, u32:0>("adc_tick");
-        let (synth_tick_s, synth_tick_r) = chan<megabytebeat::SynthTick, u32:0>("synth_tick");
-        let (ctrl_s, ctrl_r) = chan<TtCtrl, u32:0>("tt_ctrl");
-        let (pcm_core_s, pcm_core_r) = chan<u8[megabytebeat::N_TRACKS], u32:0>("pcm_core");
-
-        adc_ramp::AdcRamp4b<false>::new(en_r, adc_in_r, adc_tick_s).spawn();
-        TtParamStage::new(adc_tick_r, dac_sel_r, synth_tick_s, ctrl_s).spawn();
-        megabytebeat::MegaBytebeatCore<megabytebeat::N_TRACKS, false>::new(
-            synth_tick_r, step_r, step_mode_r, t_rst_r, pcm_core_s)
-            .spawn();
-        TtOutput::new(pcm_core_r, ctrl_r, dac_ext_r, pcm_s, dac_s, uo_s, uio_s).spawn();
-        Self {}
+        Self {
+            en_r,
+            step_r,
+            step_mode_r,
+            t_rst_r,
+            adc_in_r,
+            dac_sel_r,
+            dac_ext_r,
+            pcm_s,
+            dac_s,
+            uo_s,
+            uio_s,
+            adc: adc_ramp::AdcState<u32:4, false>::new(),
+            state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>::new(),
+        }
     }
 
-    fn next(self) {}
+    fn next(self) {
+        let adc = read(self.adc);
+        let state = read(self.state);
+
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let (tok_s, step_rising) = recv(join(), self.step_r);
+        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
+        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
+        let (tok_d, dac_sel) = recv(join(), self.dac_sel_r);
+        let (tok_x, dac_ext) = recv(join(), self.dac_ext_r);
+        let tok = join(tok_e, tok_a, tok_s, tok_m, tok_r, tok_d, tok_x);
+
+        let (next_adc, _, _, _) = adc.step(en, adc_in);
+        let adc_params = adc.packed_committed();
+
+        let sel0 = dac_sel[0];
+        let sel1 = dac_sel[1];
+        let params_eff = match sel0 {
+            u3:5 => adc_ramp::DEFAULT_PARAMS_4B,
+            _ => adc_params,
+        };
+        let (next_state, pcm) = state.step(
+            bytebeat::broadcast_4b(params_eff), step_rising, step_mode, t_rst,
+            megabytebeat::GrainCmd::HOLD);
+
+        let preset_track = if (sel1 as u32) < megabytebeat::N_TRACKS { sel1 } else { u3:0 };
+        let adc_nibbles = u4[4]:[
+            adc_params[0+:u4],
+            adc_params[4+:u4],
+            adc_params[8+:u4],
+            adc_params[12+:u4],
+        ];
+        let adc_bank = sel1[0+:u1];
+
+        let dac_codes = for (i, acc): (u32, u8[2]) in u32:0..u32:2 {
+            let code = match sel0 {
+                // Mode 5: ADC-bypass preset playback on selected dac1_sel track.
+                u3:5 => pcm[preset_track],
+                // Mode 6: uio_in drives both DAC0 & DAC1 directly.
+                u3:6 => dac_ext,
+                // Mode 7: ADC->DAC loopback (ui[5]=0 -> adc[0,1]; ui[5]=1 -> adc[2,3]).
+                u3:7 => adc_nibbles[adc_bank ++ (i as u1)] ++ u4:0,
+                // Modes 0..4: per-DAC track mux with out-of-range fallback to channel index.
+                _ => {
+                    let sel_i = dac_sel[i] as u32;
+                    let idx = if sel_i < megabytebeat::N_TRACKS { sel_i } else { i };
+                    pcm[idx as megabytebeat::TrackSel]
+                },
+            };
+            update(acc, i, code)
+        }(u8[2]:[0, ...]);
+        let dacs = dac::r2r_dac_bank<u32:2>(en, dac_codes);
+
+        // Digital outputs (clamped to 0 when !en):
+        //   - Modes 0..6: uo_s = dac_codes[0] (raw 8-bit PCM in 0..5, dac_ext echo in 6), uio_s = 0
+        //   - Mode 7:     uo_s = {b, a} (`adc_params[7:0]`), uio_s = {d, c} (`adc_params[15:8]`)
+        let (uo_raw, uio_raw) = match sel0 {
+            u3:7 => (adc_params[0+:u8], adc_params[8+:u8]),
+            _ => (dac_codes[0], u8:0),
+        };
+        let uo_out = if en { uo_raw } else { u8:0 };
+        let uio_out = if en { uio_raw } else { u8:0 };
+
+        send(tok, self.pcm_s, pcm);
+        send(tok, self.dac_s, dacs);
+        send(tok, self.uo_s, uo_out);
+        send(tok, self.uio_s, uio_out);
+        write(self.adc, next_adc);
+        write(self.state, next_state);
+    }
 }
 
 #[test]
@@ -512,7 +478,7 @@ impl MegaBytebeatTTMode5PresetTest {
     fn next(self) {
         // Mode 5 (preset 0x0a2a): drive extreme ADC inputs [15, 0, 12, 3] -> 0x3c0f, verify
         // synth ignores them and computes preset 0x0a2a on tick 19 (t=4), while background ADC
-        // sweep still latches 0x3c0f into AdcRamp4b.params.
+        // sweep still latches 0x3c0f into AdcRamp<u32:4, false>.
         let tok = for (_, tok): (u32, token) in u32:0..u32:20 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
