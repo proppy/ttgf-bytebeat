@@ -207,3 +207,82 @@ try:
     log("IR-JIT WAV parity PASSED.")
 finally:
     shutil.rmtree(Path("gen/output/dslx"), ignore_errors=True)
+
+phase("Deterministic Formal Equivalence (XLS IR & Kepler Formal SEC)")
+with tempfile.TemporaryDirectory(prefix="xls_formal_") as ftmp:
+    froot = Path(ftmp)
+    old_f = froot / "old"
+    new_f = froot / "new"
+    old_f.mkdir()
+    new_f.mkdir()
+    clk_target = next(t for t in TARGETS if t[0] == "ClkDiv250")
+    adc_target = next(t for t in TARGETS if t[0] == "AdcRamp8b")
+    await asyncio.gather(
+        _compile_one(old_dir, clk_target, old_f),
+        _compile_one(new_dir, clk_target, new_f),
+        _compile_one(new_dir, adc_target, new_f),
+    )
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "ir-equiv",
+            "--ref",
+            str(old_f / "ClkDiv250.opt.ir"),
+            "--impl",
+            str(new_f / "ClkDiv250.opt.ir"),
+            "--top",
+            "__clk_div__ClkDivDual__10_25_4_5_next",
+            "--activation-count",
+            "5",
+            "--xls-dir",
+            str(new_dir),
+        ],
+        env=env,
+        check=True,
+    )
+    log("XLS IR equivalence PASSED: ClkDiv250 old.opt.ir <-> new.opt.ir")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "sec",
+            "--top",
+            "dut",
+            "--rtl",
+            str(new_f / "ClkDiv250.v"),
+            "--reset",
+            "reset:high",
+        ],
+        env=env,
+        check=True,
+    )
+    log("Kepler Formal SEC PASSED: ClkDiv250")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "stuff.formal",
+            "sec",
+            "--top",
+            "dut",
+            "--rtl",
+            "adc/sc_adc_ramp_1ch_8b.v",
+            "--rtl",
+            str(new_f / "AdcRamp8b.v"),
+            "--define",
+            "SIM",
+            "--dff-aligned",
+        ],
+        env=env,
+        check=True,
+    )
+    log("Kepler Formal DFF-aligned SEC PASSED: AdcRamp8b")

@@ -178,7 +178,7 @@ jobs:
           uv run python -m adc --bits 8 --check-spef ishikai/final/spef --channels 4 --in-nets ua[12],ua[13],ua[14],ua[15]
           uv run python -m dac --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
-      - name: Formal equivalence check (Kepler Formal post-PnR LEC & clk_div/input_sync RTL-to-Gate SEC)
+      - name: Formal equivalence check (Kepler Formal post-PnR LEC & clk_div/input_sync/adc_ramp_8b RTL-to-Gate SEC)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
@@ -209,6 +209,14 @@ jobs:
             --param PULSE_STRETCH=0 \
             --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
             --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top adc_ramp_8b \
+            --rtl adc/sc_adc_ramp_1ch_8b.v \
+            --rtl gen/ishikai/adc_ramp_8b.v \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_8b.lib \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --dff-aligned \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: Stage and validate drop-in bundle
