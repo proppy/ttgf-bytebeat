@@ -514,6 +514,18 @@ def test_target_min_dffs_floors_and_sec_param_override(tmp_path: Path) -> None:
     assert res.total_outputs == 3
     assert res.proven_outputs == 3
 
+    res_sre = formal.verify_rtl_sec(
+        [rtl],
+        "input_sync",
+        pdk,
+        params=[("PULSE_STRETCH", "1"), ("SUPPRESS_RESET_EDGE", "1")],
+        reset_ports=[("rst", True)],
+        reset_cycles=2,
+    )
+    assert res_sre.equivalent is True
+    assert res_sre.total_outputs == 3
+    assert res_sre.proven_outputs == 3
+
 
 def test_sanitize_xls_priority_sel_exhaustive_and_nonvacuous() -> None:
     verilog_psel = """\
