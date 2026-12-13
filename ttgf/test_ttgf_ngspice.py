@@ -170,7 +170,6 @@ def _build_verilator_cosim_so(
             (TTGF_DIR / "test_cosim_tb.v").read_text(encoding="utf-8"),
             (TTGF_DIR / "tt_um_proppy_megabytebeat.v").read_text(encoding="utf-8"),
             (STUFF_DIR / "input_sync.v").read_text(encoding="utf-8"),
-            (STUFF_DIR / "xls_fifo_wrapper.v").read_text(encoding="utf-8"),
             core_sv.read_text(encoding="utf-8"),
             (ADC_DIR / "sc_adc_ramp_1ch_4b.v").read_text(encoding="utf-8"),
             (DAC_DIR / "sc_r2r_dac_8bit.v").read_text(encoding="utf-8"),
