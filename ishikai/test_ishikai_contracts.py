@@ -327,6 +327,9 @@ def test_chip_ishikai_6macro_south_placement_invariants(tmp_path: Path) -> None:
             assert info["orientation"] in ("N", "FN"), f"{path} unexpected orientation"
             assert y < 200.0, f"South-bay macro {path} unexpectedly high: y={y}"
             boxes.append((path, x, y, x + w, y + h))
+    assert len({y for _, _, y, _, _ in boxes}) == 1, (
+        f"Expected all 6 South macros aligned on a single row, got Ys={sorted({y for _, _, y, _, _ in boxes})}"
+    )
     for i in range(len(boxes)):
         n1, x1a, y1a, x1b, y1b = boxes[i]
         for j in range(i + 1, len(boxes)):
