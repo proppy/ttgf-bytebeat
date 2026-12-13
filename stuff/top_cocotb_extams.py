@@ -107,8 +107,8 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         spef_path=spef_path,
         auto_spef=False,
         in_nets=variant.adc_in_nets,
-        max_sync_interval_ns=1_500.0,
-        tran_step="1.5u",
+        max_sync_interval_ns=600.0,
+        tran_step="1u",
         bits=8,
     )
     dac_ams = DacAmsBridge.create(
@@ -122,7 +122,7 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
     assert adc_ams is not None and dac_ams is not None, (
         "[ishikai] AMS_NGSPICE=1 required: AdcAmsBridge/DacAmsBridge returned None"
     )
-    mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams, max_sync_interval_ns=1_500.0)
+    mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams, max_sync_interval_ns=600.0)
     analog_vcd = OUTPUT_DIR / variant.name / f"analog_{suffix}_{sim_name}.vcd"
 
     adc_trips = _get_adc_trip_points(adc_ams)
@@ -634,8 +634,8 @@ async def cocotb_adc_ams_pvt(
         spef_path=spef_path,
         auto_spef=False,
         in_nets=variant.adc_in_nets,
-        max_sync_interval_ns=1_500.0 if is_ishikai else 5_000.0,
-        tran_step="1.5u" if is_ishikai else "2u",
+        max_sync_interval_ns=600.0 if is_ishikai else 5_000.0,
+        tran_step="1u" if is_ishikai else "2u",
         bits=adc_bits,
     )
     assert adc_ams is not None, (

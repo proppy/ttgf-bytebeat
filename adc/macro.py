@@ -1126,7 +1126,14 @@ def prepare_ams_spice(
     cell_name, ams_subckt = _adc_defaults(bits)[:2]
     out_dir.mkdir(parents=True, exist_ok=True)
     adc_ng = out_dir / f"{cell_name}_ngspice.cir"
-    adc_ng.write_text(analog.spice_to_ngspice(adc_spice, tech=tech))
+    if bits == BITS_8:
+        adc_ng.write_text(
+            analog.reduce_pex_rc(
+                analog.spice_to_ngspice(adc_spice, tech=tech, fold_fets=False), tech=tech
+            )
+        )
+    else:
+        adc_ng.write_text(analog.spice_to_ngspice(adc_spice, tech=tech))
     wrapper = out_dir / f"{ams_subckt}.spice"
     wrapper.write_text(
         export_ams_spice(

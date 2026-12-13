@@ -179,8 +179,8 @@ async def cocotb_wav_param_sweep_ams(dut):
             spef_path=spef_path,
             auto_spef=False,
             in_nets=variant.adc_in_nets,
-            max_sync_interval_ns=1_500.0,
-            tran_step="1.5u",
+            max_sync_interval_ns=600.0,
+            tran_step="1u",
             bits=8,
         )
         dac_ams = DacAmsBridge.create(
@@ -197,12 +197,13 @@ async def cocotb_wav_param_sweep_ams(dut):
         assert all(adc_trips[k + 1] > adc_trips[k] for k in range(len(adc_trips) - 1))
         assert all(dac_luts[0][k + 1] > dac_luts[0][k] for k in range(255))
 
-        mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams, max_sync_interval_ns=1_500.0)
+        mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams, max_sync_interval_ns=600.0)
         adc_ams.set_codes([*steps_8b[0], 0], trips=adc_trips)
         captured_buf = bytearray()
         golden_buf = bytearray()
         v_track: list[float] = []
-        await mixed_ams.start(duration_ns=3_600_000.0, analog_vcd=None)
+        # 16 (track sel) + 36 (step0: 5 settle + 4 check) + 72 (step1: 14 settle + 4 check) = 124 gclk = 3.875 ms
+        await mixed_ams.start(duration_ns=4_200_000.0, analog_vcd=None)
         try:
             await adapter.release_reset(enable=True)
             await adapter.select_ishikai_track_at_t0(track)
@@ -212,7 +213,7 @@ async def cocotb_wav_param_sweep_ams(dut):
                 if step_idx > 0:
                     await FallingEdge(dut.clk)
                     adc_ams.set_codes([*cv8, 0], trips=adc_trips)
-                settle_frames = 8 if step_idx == 0 else 14
+                settle_frames = 5 if step_idx == 0 else 14
                 for _ in range(settle_frames * 4):
                     await RisingEdge(adapter.core_clk)
                     tick += 1

@@ -393,10 +393,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install libngspice0
+      - name: Install ngspice and libngspice0
         run: |
           sudo apt-get update
-          sudo apt-get install -y libngspice0
+          sudo apt-get install -y ngspice libngspice0
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
