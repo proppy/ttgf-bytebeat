@@ -272,15 +272,13 @@ def _plan_south_staggered_macros(
     core_x0: float,
     core_x1: float,
 ) -> tuple[dict[str, tuple[float, float]], dict[str, str]]:
-    """Place South-edge macros in 2 staggered rows (Row 0: 4 macros, Row 1: 2 corridor ADCs).
+    """Place South-edge macros in a single aligned row when they fit, else 2 staggered rows.
 
-    In the 19-pad TFoM layout (`ua[5..0]` left-to-right across 896.00 um):
-    - Row 0 (`y = 47.04 um`): `ua[5]` (Needle ADC, FN), `ua[4]` (Audio DAC, N), `ua[2]` (CV c ADC, N),
-      `ua[0]` (CV a ADC, N), leaving ~90 um open routing corridors centered on `ua[3]` and `ua[1]`.
-    - Row 1 (`y = 109.76 um`): `ua[3]` (CV d ADC, FN) and `ua[1]` (CV b ADC, FN), with `adc_in`
-      aligned within ~1 um of their South `ua[3]` / `ua[1]` pins so routes drop straight down
-      through the Row 0 corridors without crossing any poly resistors, while leaving the entire
-      region above `ua[4]` (`DAC0`) unobstructed for its 9x `clkbuf_20` drivers.
+    On the 896.00 um ISHI-KAI 19-pad TFoM die (`usable core width = 833.28 um >= 731.92 um`
+    minimum for 5x `sc_adc_ramp_1ch_8b` + 1x `r2r_ladder_8bit`), all 6 macros align on a single
+    South row (`y = 47.04 um`): `ua[5]` (Needle ADC, FN), `ua[4]` (Audio DAC, N), and `ua[3..0]`
+    (4x CV ADCs, N) directly above their respective `ua[5..0]` pins. On narrower dies where 1 row
+    cannot fit, falls back to 2 staggered rows (Row 0: 4 macros, Row 1: 2 corridor ADCs).
     """
     ltr_specs = sorted(specs, key=lambda s: ua_pins[s.ua_idx][1])
     row0_y = chip.snap_up(row_y0 + 4 * gf180.ROW_H, 2 * gf180.ROW_H)  # 47.04
@@ -291,6 +289,7 @@ def _plan_south_staggered_macros(
 
     # Margin from macro edge to halo+endcap outer boundary (snapped to SITE_W = 0.56 um)
     pad_x = chip.snap_up(chip.FP_MACRO_HORIZONTAL_HALO + gf180.ENDCAP_W, gf180.SITE_W)  # 6.16
+    gap_x = chip.snap_up(2.0 * pad_x + 1.12, gf180.SITE_W)  # 13.44 um macro-to-macro gap
     min_mx = chip.snap_up(core_x0 + pad_x, gf180.SITE_W)  # 37.52
 
     def _clamp_mx(desired: float, w: float) -> float:
@@ -300,8 +299,35 @@ def _plan_south_staggered_macros(
     coords_by_path: dict[str, tuple[float, float]] = {}
     orient_by_path: dict[str, str] = {}
 
+    # Single-row South alignment when all macros + gaps fit inside usable core width
+    total_1row_w = sum(s.w for s in ltr_specs) + max(0, len(ltr_specs) - 1) * gap_x + 2.0 * pad_x
+    if ltr_specs and total_1row_w <= (core_x1 - core_x0) + 1e-6:
+        orients = [
+            "FN" if (i == 0 and s.cell != chip.DAC_CELL_NAME) else "N"
+            for i, s in enumerate(ltr_specs)
+        ]
+        mxs: list[float] = []
+        for s, orient in zip(ltr_specs, orients, strict=True):
+            eff_pin_x = round(s.w - s.pin_x, 2) if orient == "FN" else s.pin_x
+            mxs.append(_clamp_mx(ua_pins[s.ua_idx][1] - eff_pin_x, s.w))
+        # Legalize right-to-left first so ua[3..0] stay pin-aligned, then left-to-right from min_mx
+        for i in range(len(mxs) - 2, -1, -1):
+            max_left = chip.snap_down(mxs[i + 1] - gap_x - ltr_specs[i].w, gf180.SITE_W)
+            if mxs[i] > max_left + 1e-6:
+                mxs[i] = max_left
+        if mxs[0] < min_mx - 1e-6:
+            mxs[0] = min_mx
+        for i in range(1, len(mxs)):
+            min_right = chip.snap_up(mxs[i - 1] + ltr_specs[i - 1].w + gap_x, gf180.SITE_W)
+            if mxs[i] < min_right - 1e-6:
+                mxs[i] = min_right
+        for s, mx, orient in zip(ltr_specs, mxs, orients, strict=True):
+            coords_by_path[s.path] = (mx, row0_y)
+            orient_by_path[s.path] = orient
+        return coords_by_path, orient_by_path
+
     if len(ltr_specs) == 6:
-        # Canonical 6-macro staggered 4 + 2 packing: Row 0 = indices (0, 1, 3, 5), Row 1 = (2, 4)
+        # Narrow-die fallback: 6-macro staggered 4 + 2 packing: Row 0 = (0, 1, 3, 5), Row 1 = (2, 4)
         s0, s1, s2, s3, s4, s5 = ltr_specs
 
         # Row 0 left pair: leftmost ADC (FN) + adjacent DAC (N)
@@ -309,7 +335,6 @@ def _plan_south_staggered_macros(
         coords_by_path[s0.path] = (mx0, row0_y)
         orient_by_path[s0.path] = "FN"
 
-        gap_x = chip.snap_up(2.0 * pad_x + 1.12, gf180.SITE_W)  # 13.44 um macro-to-macro gap
         mx1_min = round(mx0 + s0.w + gap_x, 2)
         mx1_des = ua_pins[s1.ua_idx][1] - s1.pin_x
         mx1 = _clamp_mx(max(mx1_min, mx1_des), s1.w)
@@ -342,7 +367,6 @@ def _plan_south_staggered_macros(
     # Generic fallback for other South-edge macro counts: greedy 2-row packing
     row0_cursor = min_mx
     row1_cursor = min_mx
-    gap_x = chip.snap_up(2.0 * pad_x + 1.12, gf180.SITE_W)
     for idx, spec in enumerate(ltr_specs):
         pin_x_target = ua_pins[spec.ua_idx][1]
         use_row0 = (idx % 2 == 0) or (spec.cell == chip.DAC_CELL_NAME)
