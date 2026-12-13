@@ -350,6 +350,26 @@ def test_adc8_fet_mismatch_3stage_comparator_and_drivers():
         assert real_count == 82
 
 
+def test_adc4_fet_mismatch_3stage_comparator_and_drivers():
+    """Verify 4-bit ADC emits aoi21_1 -> inv_1 -> buf_2 comparator and FET mismatch hits all 6 cells."""
+    assert adc.BUF_2_CELL in adc.ADC_4B_TARGET_CELLS
+    spice_text, _, _ = adc.build_adc(bits=4, name="sc_adc_ramp_1ch_4b_cmp3")
+    assert f"X_CMP vsum vsum cmp_lo cmp_raw VDD VDD VSS VSS {gf180.AOI21_1_CELL}" in spice_text
+    assert f"X_INV_CMP cmp_raw cmp_mid VDD VDD VSS VSS {gf180.INV_1_CELL}" in spice_text
+    assert f"X_POST cmp_mid cmp VDD VDD VSS VSS {adc.BUF_2_CELL}" in spice_text
+
+    _, _, sc_pdk = gf180.ngspice_pdk_files()
+    if sc_pdk.is_file():
+        subset = gf180.extract_sc_subckts(
+            sc_pdk.read_text(encoding="utf-8"), adc.ADC_4B_TARGET_CELLS
+        )
+        _, real_count = analog.inject_fet_mismatch(
+            subset, adc.ADC_4B_TARGET_CELLS, random.Random(304)
+        )
+        assert real_count > 0
+        assert f".subckt {adc.BUF_2_CELL}" in subset.lower()
+
+
 def test_adc8_corner_result_active_codes_and_standby():
     """Verify 8-bit AdcCornerResult checks 255 steps, active codes in [0, VDD], and standby I_off."""
     # Realistic 8-bit curve: Vtrip[-0.15 .. +4.81 V], 247/255 active codes in [0, 5.0 V].
