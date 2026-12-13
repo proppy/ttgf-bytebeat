@@ -966,6 +966,8 @@ def ams_block(
     tran_step: str = "5u",
     subckt: str = AMS_SUBCKT,
     pdk_root: Path | None = None,
+    sc_spice_override: Path | None = None,
+    opt_line: str = ".options klu method=gear",
     tech=gf180,
 ):
     """Build a `cocotbext-ams` `AnalogBlock` binding a `u_r2r` handle to `sc_r2r_dac_8bit`."""
@@ -984,8 +986,15 @@ def ams_block(
         vss=0.0,
         tran_step=tran_step,
         extra_lines=[
-            *analog.ngspice_pdk_lines(corner, rcorner, pdk_root=pdk_root, temp=temp, tech=tech),
-            ".options klu method=gear",
+            *analog.ngspice_pdk_lines(
+                corner,
+                rcorner,
+                pdk_root=pdk_root,
+                temp=temp,
+                sc_spice_override=sc_spice_override,
+                tech=tech,
+            ),
+            opt_line,
         ],
         init_commands=list(gf180.NGSPICE_INIT_COMMANDS),
         edge_time_ns=edge_time_ns,

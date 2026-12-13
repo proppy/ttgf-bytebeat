@@ -495,9 +495,9 @@ def test_cli_lec_exit_codes_and_summary(tmp_path: Path) -> None:
 
 
 def test_target_min_dffs_floors_and_sec_param_override(tmp_path: Path) -> None:
-    """Verify hardened production `min_dffs` floors (100 TT / 350 ISHI-KAI) and `--param` SEC."""
+    """Verify hardened production `min_dffs` floors (100 TT / 180 ISHI-KAI) and `--param` SEC."""
     assert formal.TARGETS["tinytapeout"].min_dffs >= 100
-    assert formal.TARGETS["ishikai"].min_dffs >= 350
+    assert formal.TARGETS["ishikai"].min_dffs >= 180
 
     pdk, _ = _write_mock_libs(tmp_path)
     repo_root = Path(__file__).resolve().parent.parent

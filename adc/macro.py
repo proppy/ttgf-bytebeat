@@ -1126,7 +1126,14 @@ def prepare_ams_spice(
     cell_name, ams_subckt = _adc_defaults(bits)[:2]
     out_dir.mkdir(parents=True, exist_ok=True)
     adc_ng = out_dir / f"{cell_name}_ngspice.cir"
-    adc_ng.write_text(analog.spice_to_ngspice(adc_spice, tech=tech))
+    if bits == BITS_8:
+        adc_ng.write_text(
+            analog.reduce_pex_rc(
+                analog.spice_to_ngspice(adc_spice, tech=tech, fold_fets=False), tech=tech
+            )
+        )
+    else:
+        adc_ng.write_text(analog.spice_to_ngspice(adc_spice, tech=tech))
     wrapper = out_dir / f"{ams_subckt}.spice"
     wrapper.write_text(
         export_ams_spice(
@@ -1186,8 +1193,22 @@ def measure_trip_points(
     channel: int | None = None,
     pdk_root: Path | None = None,
     tech=gf180,
+    *,
+    bits: int = BITS,
 ) -> list[float]:
-    """Measure the 15 BSIM3v3 + R-2R (+ SPEF RC) comparator trip voltages in-process via `libngspice0`."""
+    """Measure BSIM3v3 + R-2R (+ SPEF RC) comparator trip voltages (15 for 4-bit, 255 for 8-bit)."""
+    if bits == BITS_8:
+        from stuff import cosim as _cosim
+
+        adc_text = analog.spice_to_ngspice(adc_spice, tech=tech)
+        with tempfile.TemporaryDirectory(prefix="adc8b_sc_") as sc_tmp:
+            sc_text = _cosim.write_folded_sc_spice(Path(sc_tmp), pdk_root=pdk_root).read_text(
+                encoding="utf-8"
+            )
+        t_c = 27.0 if temp is None else temp
+        trips, _, _ = _run_adc_8b_dc(adc_text, sc_text, corner, rcorner, vdd, t_c)
+        return trips
+
     global _DC_SIM
     from cocotbext.ams._ngspice import NgspiceInterface
 
@@ -1263,6 +1284,7 @@ def ams_block(
     tran_step: str = "2u",
     subckt: str | None = None,
     pdk_root: Path | None = None,
+    sc_spice_override: Path | None = None,
     tech=gf180,
     *,
     bits: int = BITS,
@@ -1271,6 +1293,11 @@ def ams_block(
     from cocotbext.ams import AnalogBlock, DigitalPin
 
     resolved_subckt = _adc_defaults(bits)[1] if subckt is None else subckt
+    opt_line = (
+        ".options klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9"
+        if bits == BITS_8
+        else ".options klu method=gear"
+    )
     return AnalogBlock(
         name=name,
         spice_file=wrapper_spice,
@@ -1285,8 +1312,15 @@ def ams_block(
         vss=0.0,
         tran_step=tran_step,
         extra_lines=[
-            *analog.ngspice_pdk_lines(corner, rcorner, pdk_root=pdk_root, temp=temp, tech=tech),
-            ".options klu method=gear",
+            *analog.ngspice_pdk_lines(
+                corner,
+                rcorner,
+                pdk_root=pdk_root,
+                temp=temp,
+                sc_spice_override=sc_spice_override,
+                tech=tech,
+            ),
+            opt_line,
         ],
         init_commands=list(gf180.NGSPICE_INIT_COMMANDS),
         edge_time_ns=edge_time_ns,

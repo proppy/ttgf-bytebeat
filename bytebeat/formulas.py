@@ -447,6 +447,53 @@ def select_side_dacs(pcm_24: list[int], side: int) -> list[int]:
     return [pcm_24[23]] * 8
 
 
+N_TRACKS_24: int = 24
+
+
+def needle_semitone(adc_8b: int) -> int:
+    """Quantize 8-bit ADC code (`0..255`, `0..5.0 V`) to 1V/Oct semitone (`0..60`, `83.33 mV/semi`)."""
+    return (((adc_8b & 0xFF) * 60) + 128) >> 8
+
+
+def resolve_track(base_track: int, needle_adc_8b: int, needle_en: bool) -> int:
+    """Resolve active track index (`0..23`) from `base_track` + optional 1V/Oct needle offset."""
+    base = base_track % N_TRACKS_24
+    if not needle_en:
+        return base
+    return (base + (needle_semitone(needle_adc_8b) % N_TRACKS_24)) % N_TRACKS_24
+
+
+def update_base_track(
+    base_track: int,
+    *,
+    track_up_rising: bool = False,
+    track_down_rising: bool = False,
+    track_both_high: bool = False,
+) -> int:
+    """Update wrapping `base_track` (`0..23`), snapping to `0` when both buttons are high."""
+    cur = base_track % N_TRACKS_24
+    if track_both_high or (track_up_rising and track_down_rising):
+        return 0
+    if track_up_rising:
+        return 0 if cur == N_TRACKS_24 - 1 else cur + 1
+    if track_down_rising:
+        return N_TRACKS_24 - 1 if cur == 0 else cur - 1
+    return cur
+
+
+def eval_ishikai_track(
+    t: int,
+    track: int,
+    adc_en: bool,
+    params_8b: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> int:
+    """Exact single-track reference matching `ishikai_megabytebeat::MegaBytebeatIshikai`."""
+    idx = track % N_TRACKS_24
+    if not adc_en:
+        return eval_tracks_24_defaults(t)[idx]
+    return eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), params_8b)[idx]
+
+
 # Variable grain-size table for ISHI-KAI `step_mode == 1` (samples @ 8 kHz; all multiples of 32).
 # Matching `GRAIN_SEL_DEFAULT` and `GRAIN_LENS` in `bytebeat/megabytebeat.x`.
 GRAIN_SEL_DEFAULT: int = 3

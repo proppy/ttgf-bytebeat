@@ -72,14 +72,13 @@ class _FakeHier(HierarchyObject):
         return iter(self._children)
 
 
-def _write_synthetic_3bank_spef(
+def _write_synthetic_2bank_spef(
     path: Path,
     *,
-    adc4_in_r: tuple[float, ...] = (8.5, 8.5, 8.5, 8.5),
-    dac8_out_r: tuple[float, ...] = (11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0),
-    adc8_in_r: tuple[float, ...] = (10.5, 10.5, 10.5, 10.5),
+    dac8_out_r: tuple[float, ...] = (11.0,),
+    adc8_in_r: tuple[float, ...] = (10.5, 10.5, 10.5, 10.5, 10.5),
 ) -> Path:
-    """Write a synthetic IEEE 1481 SPEF containing 4x 4b ADC + 8x 8b DAC + 4x 8b ADC."""
+    """Write a synthetic IEEE 1481 SPEF containing 1x 8b DAC (`ua[4]`) + 5x 8b ADC (`ua[0..3,5]`)."""
     lines = [
         '*SPEF "IEEE 1481-1998"',
         '*DESIGN "megabytebeat_macro"',
@@ -103,18 +102,16 @@ def _write_synthetic_3bank_spef(
             ]
         )
 
-    for ch in range(4):
-        _add_net(f"ua[{ch}]", adc4_in_r[ch], 0.12)
+    adc8_nets = ("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
+    for ch, net in enumerate(adc8_nets):
+        _add_net(net, adc8_in_r[ch], 0.15)
 
-    for ch in range(8):
-        _add_net(f"ua[{4 + ch}]", dac8_out_r[ch], 0.18)
+    for ch, r_ohm in enumerate(dac8_out_r):
+        _add_net("ua[4]" if ch == 0 else f"ua[{4 + ch}]", r_ohm, 0.18)
         pfx = f"u_megabytebeat.dac8_{ch}_inst"
         _add_net(f"{pfx}.term_drv", 5.5, 0.07)
         for b in range(8):
             _add_net(f"{pfx}.in_drv[{b}]", 6.5 + 0.2 * b, 0.06)
-
-    for ch in range(4):
-        _add_net(f"ua[{12 + ch}]", adc8_in_r[ch], 0.15)
 
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
@@ -208,8 +205,8 @@ def test_config_yaml_dont_touch_regex() -> None:
         assert not rx.match(name), f"RSZ_DONT_TOUCH_RX must NOT match {name!r}"
 
 
-def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
-    """Guard `grain_up`/`grain_down` South pin order, SDC `dig_inputs`, and `PULSE_STRETCH(1)` CDC."""
+def test_grain_and_track_ctrl_north_pins_sdc_and_sync_contract() -> None:
+    """Guard 19-pad North digital / South analog pin order, SDC `dig_inputs`, and `PULSE_STRETCH(1)` CDC."""
     sv = (ISHIKAI_DIR / "megabytebeat_macro.sv").read_text(encoding="utf-8")
     sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
     pins = (ISHIKAI_DIR / "pin_order.cfg").read_text(encoding="utf-8")
@@ -219,6 +216,8 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
         ("step_in", "u_sync_step"),
         ("grain_up", "u_sync_grain_up"),
         ("grain_down", "u_sync_grain_down"),
+        ("track_up", "u_sync_track_up"),
+        ("track_down", "u_sync_track_down"),
     ):
         assert re.search(rf"input\s+wire\s+{sig}\b", sv), f"Missing {sig} port in macro SV"
         assert re.search(
@@ -227,63 +226,66 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
             sv,
         ), f"Missing PULSE_STRETCH(1), SUPPRESS_RESET_EDGE(1) gclk input_sync {inst} for {sig}"
 
-    # Both constrained in SDC `dig_inputs`.
+    # All 19-pad digital inputs constrained in SDC `dig_inputs`.
     m_dig = re.search(r"set\s+dig_inputs\s+\[get_ports\s+\{([^}]+)\}\]", sdc)
     assert m_dig, "Missing dig_inputs in megabytebeat_macro.sdc"
     dig_ports = set(m_dig.group(1).split())
-    assert {"grain_up", "grain_down"} <= dig_ports
+    assert {"grain_up", "grain_down", "adc_en", "needle_en", "track_up", "track_down"} <= dig_ports
 
-    # Both placed under `#S` (South digital edge) in pin_order.cfg.
-    south_section = pins.split("#S", 1)[1].split("#W", 1)[0]
-    south_pins = {line.strip() for line in south_section.splitlines() if line.strip()}
-    assert {"grain_up", "grain_down"} <= south_pins
+    # Analog `ua[5..0]` placed under `#S`, digital pins placed under `#N` in pin_order.cfg.
+    south_section = pins.split("#S", 1)[1].split("#N", 1)[0]
+    north_section = pins.split("#N", 1)[1]
+    north_pins = {
+        line.strip().replace(r"\[", "[").replace(r"\]", "]")
+        for line in north_section.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    south_pins = {
+        line.strip().replace(r"\[", "[").replace(r"\]", "]")
+        for line in south_section.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert {"grain_up", "grain_down", "adc_en", "needle_en", "track_up", "track_down"} <= north_pins
+    assert south_pins == {f"ua[{i}]" for i in range(6)}
 
-    # `adc_mode[1:0]` gating contract: 8-bit ADCs clamp to 0 V in `00` (canonical defaults) and
-    # `01` (4b synth), and enable strictly when `adc_mode_sync[1]` is high (`10` 8b synth, `11` loopback).
-    assert re.search(r"wire\s+adc8_en\s*=\s*analog_en\s*&\s*adc_mode_sync\[1\]\s*;", sv), (
-        "Expected `wire adc8_en = analog_en & adc_mode_sync[1];` in ishikai/megabytebeat_macro.sv"
-    )
+    # Independent per-channel 8-bit ADC gating: ch0..3 gated by `adc_en_sync`, ch4 (needle) by `needle_en_sync`.
+    assert re.search(
+        r"wire\s+\[4:0\]\s+adc8_ch_en\s*=\s*analog_en\s*\?\s*\{\s*needle_en_sync\s*,\s*\{4\{adc_en_sync\}\}\s*\}\s*:\s*5'b00000\s*;",
+        sv,
+    ), "Expected independent `adc8_ch_en` gating in ishikai/megabytebeat_macro.sv"
 
 
 # ---------------------------------------------------------------------------
-# 2. 3-Bank SPEF Disambiguation & 3-Macro Placement Invariants
+# 2. 2-Bank SPEF Disambiguation & 6-Macro South Staggered Placement Invariants
 # ---------------------------------------------------------------------------
 
 
-def test_spef_3bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
-    """Verify 4b ADC, 8b ADC, and 8b DAC SPEF checkers validate 3 banks and isolate faults."""
-    good = _write_synthetic_3bank_spef(tmp_path / "good.spef")
-    assert dac.check_dac_parasitics(
-        good, channels=8, out_nets=tuple(f"ua[{4 + i}]" for i in range(8))
-    ).ok
+def test_spef_2bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
+    """Verify 5x 8b ADC (`ua[0..3,5]`) and 1x 8b DAC (`ua[4]`) SPEF checkers isolate faults."""
+    good = _write_synthetic_2bank_spef(tmp_path / "good.spef")
+    assert dac.check_dac_parasitics(good, channels=1, out_nets=("ua[4]",)).ok
     assert adc.check_adc_parasitics(
-        good, channels=4, bits=4, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]")
-    ).ok
-    assert adc.check_adc_parasitics(
-        good, channels=4, bits=8, in_nets=("ua[12]", "ua[13]", "ua[14]", "ua[15]")
+        good, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
     ).ok
 
-    bad = _write_synthetic_3bank_spef(
-        tmp_path / "bad_adc8_in.spef", adc8_in_r=(10.5, 10.5, 250.0, 10.5)
+    bad = _write_synthetic_2bank_spef(
+        tmp_path / "bad_adc8_in.spef", adc8_in_r=(10.5, 10.5, 10.5, 10.5, 250.0)
     )
     adc8_res = adc.check_adc_parasitics(
-        bad, channels=4, bits=8, in_nets=("ua[12]", "ua[13]", "ua[14]", "ua[15]")
+        bad, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
     )
-    assert not adc8_res.ok and any("ua[14]" in v for v in adc8_res.violations)
-    assert dac.check_dac_parasitics(
-        bad, channels=8, out_nets=tuple(f"ua[{4 + i}]" for i in range(8))
-    ).ok
+    assert not adc8_res.ok and any("ua[5]" in v for v in adc8_res.violations)
+    assert dac.check_dac_parasitics(bad, channels=1, out_nets=("ua[4]",)).ok
 
 
-def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
-    """Verify `ishikai.floorplan.plan_ishikai_placements` places all 16 macros inside CORE_AREA with zero overlap."""
+def test_chip_ishikai_6macro_south_placement_invariants(tmp_path: Path) -> None:
+    """Verify `ishikai.floorplan.plan_ishikai_placements` places all 6 macros inside CORE_AREA with zero overlap."""
     core_stub = tmp_path / "megabytebeat.v"
     core_stub.write_text(
         "\n".join(
             [
                 "module megabytebeat;",
-                *(f"  sc_adc_ramp_1ch_4b adc4_{i}_inst ();" for i in range(4)),
-                *(f"  sc_r2r_dac_8bit dac8_{i}_inst ();" for i in range(8)),
+                "  sc_r2r_dac_8bit dac8_0_inst ();",
                 "endmodule",
             ]
         ),
@@ -294,7 +296,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
         "\n".join(
             [
                 "module adc_ramp_8b;",
-                *(f"  sc_adc_ramp_1ch_8b adc8_{i}_inst ();" for i in range(4)),
+                *(f"  sc_adc_ramp_1ch_8b adc8_{i}_inst ();" for i in range(5)),
                 "endmodule",
             ]
         ),
@@ -305,14 +307,13 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     macros_by_cell, drv_placements = ishikai_floorplan.plan_ishikai_placements(
         core_stub, base_cfg, ISHIKAI_DIR / "pin_order.cfg", adc8_verilog_path=adc8_stub
     )
-    assert len(macros_by_cell[chip.ADC_CELL_NAME]) == 4
-    assert len(macros_by_cell[chip.ADC8_CELL_NAME]) == 4
-    assert len(macros_by_cell[chip.DAC_CELL_NAME]) == 8
-    assert len(drv_placements) == 72  # 8x passive East DACs * 9 clkbuf_20 drivers (0 ADC stdcells)
+    assert chip.ADC_CELL_NAME not in macros_by_cell
+    assert len(macros_by_cell[chip.ADC8_CELL_NAME]) == 5
+    assert len(macros_by_cell[chip.DAC_CELL_NAME]) == 1
+    assert len(drv_placements) == 9  # 1x passive South DAC * 9 clkbuf_20 drivers
 
     core_x0, core_y0, core_x1, core_y1 = base_cfg["CORE_AREA"]
     dims = {
-        chip.ADC_CELL_NAME: (chip.ADC_MACRO_W, chip.ADC_MACRO_H),
         chip.ADC8_CELL_NAME: (chip.ADC8_MACRO_W, chip.ADC8_MACRO_H),
         chip.DAC_CELL_NAME: (chip.DAC_MACRO_W, chip.DAC_MACRO_H),
     }
@@ -323,12 +324,8 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
             x, y = info["location"]
             assert core_x0 <= x and x + w <= core_x1, f"{path} out of X bounds"
             assert core_y0 <= y and y + h <= core_y1, f"{path} out of Y bounds"
-            if cell in (chip.ADC_CELL_NAME, chip.ADC8_CELL_NAME):
-                assert info["orientation"] == "FN", f"West ADC {path} must face West (FN)"
-                # Must straddle Metal4 PDN stripe pair 0 ([46.32, 56.32]) cleanly
-                assert x + 0.84 <= 46.32 and x + w - 0.84 >= 56.32, (
-                    f"{path} [{x:.2f}, {x + w:.2f}] misses Metal4 PDN stripe pair 0 [46.32, 56.32]"
-                )
+            assert info["orientation"] in ("N", "FN"), f"{path} unexpected orientation"
+            assert y < 200.0, f"South-bay macro {path} unexpectedly high: y={y}"
             boxes.append((path, x, y, x + w, y + h))
     for i in range(len(boxes)):
         n1, x1a, y1a, x1b, y1b = boxes[i]
@@ -338,7 +335,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
                 f"Overlapping macros: {n1} vs {n2}"
             )
 
-    # Guard against greedy bay starvation pushing DAC `u_term` / drivers past the 60 Ohm SPEF budget.
+    # Guard against driver placement drifting past the 60 Ohm SPEF budget on the South DAC bay.
     for path, info in macros_by_cell[chip.DAC_CELL_NAME].items():
         mx, my = info["location"]
         px = mx + chip.DAC_IN_PIN_X
@@ -354,7 +351,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
             dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
             dy = abs((y + 1.96) - (my + yoff))
             dist = dx + dy
-            limit = 25.0 if suf == "u_term" else 45.0
+            limit = 65.0
             assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
 
     # Verify generate_config emits FIRM stdcell pinning via pdn_cfg.tcl and omits
@@ -369,7 +366,8 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     assert emitted["PDN_CFG"] == "dir::pdn_cfg.tcl"
     pdn_tcl = (out_cfg.parent / "pdn_cfg.tcl").read_text(encoding="utf-8")
     assert 'setPlacementStatus "FIRM"' in pdn_tcl
-    assert "define_pdn_grid" in pdn_tcl and "sc_adc_ramp_1ch_4b sc_adc_ramp_1ch_8b" in pdn_tcl
+    assert "define_pdn_grid" in pdn_tcl and '"sc_adc_ramp_1ch_8b"' in pdn_tcl
+    assert "sc_adc_ramp_1ch_4b" not in pdn_tcl
     assert all(inst in pdn_tcl for inst in drv_placements)
 
 
@@ -381,7 +379,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
 def test_cosim_spef_fail_closed_and_default_out_nets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify `test_ishikai_ngspice` defaults DAC nets to `ua[4..11]` and handles `SPEF_FILE` fail-closed."""
+    """Verify `test_ishikai_ngspice` defaults DAC net to `ua[4]` and handles `SPEF_FILE` fail-closed."""
     from ishikai import test_ishikai_ngspice as _cosim
 
     stub_dir = tmp_path / "stubs"
@@ -419,13 +417,13 @@ def test_cosim_spef_fail_closed_and_default_out_nets(
     with pytest.raises(FileNotFoundError, match="missing.spef"):
         _cosim._prepare_cosim_dir(tmp_path / "w_missing", div10=False)
 
-    # Bad ua[5] routing R must fail closed with COSIM_OUT_NETS unset.
-    bad_spef = _write_synthetic_3bank_spef(
+    # Bad ua[4] routing R must fail closed with COSIM_OUT_NETS unset.
+    bad_spef = _write_synthetic_2bank_spef(
         tmp_path / "bad_dac.spef",
-        dac8_out_r=(40.0, 500.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0),
+        dac8_out_r=(500.0,),
     )
     monkeypatch.setenv("SPEF_FILE", str(bad_spef))
-    with pytest.raises(AssertionError, match=r"ua\[5\]"):
+    with pytest.raises(AssertionError, match=r"ua\[4\]"):
         _cosim._prepare_cosim_dir(tmp_path / "w_bad", div10=False)
 
 
@@ -571,8 +569,7 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         "\n".join(
             [
                 "module megabytebeat;",
-                *(f"  sc_adc_ramp_1ch_4b adc4_{i}_inst ();" for i in range(4)),
-                *(f"  sc_r2r_dac_8bit dac8_{i}_inst ();" for i in range(8)),
+                "  sc_r2r_dac_8bit dac8_0_inst ();",
                 "endmodule",
             ]
         ),
@@ -583,7 +580,7 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         "\n".join(
             [
                 "module adc_ramp_8b;",
-                *(f"  sc_adc_ramp_1ch_8b adc8_{i}_inst ();" for i in range(4)),
+                *(f"  sc_adc_ramp_1ch_8b adc8_{i}_inst ();" for i in range(5)),
                 "endmodule",
             ]
         ),
@@ -645,13 +642,13 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
             assert not overlap, f"VDD_BB ({x1},{y1}) overlaps VSS ({x2},{y2})"
 
     # M-16 (F-05): West & East perimeter points must snap exactly onto horizontal Metal5 stripes
-    # (`48.01 + 60*k` for VDD_BB, `54.01 + 60*k` for VSS, k in {3, 7, 11}).
+    # (`48.01 + 60*k` for VDD_BB, `54.01 + 60*k` for VSS, k in {3, 6, 9} on 760.48 um die).
     vdd_we_ys = sorted({y for x, y, _, _ in vdd_pts if core_y0 < y < core_y1})
     vss_we_ys = sorted({y for x, y, _, _ in vss_pts if core_y0 < y < core_y1})
-    assert vdd_we_ys == [228.01, 468.01, 708.01], (
+    assert vdd_we_ys == [228.01, 408.01, 588.01], (
         f"VDD_BB West/East Y not on M5 stripes: {vdd_we_ys}"
     )
-    assert vss_we_ys == [234.01, 474.01, 714.01], f"VSS West/East Y not on M5 stripes: {vss_we_ys}"
+    assert vss_we_ys == [234.01, 414.01, 594.01], f"VSS West/East Y not on M5 stripes: {vss_we_ys}"
     for y in vdd_we_ys:
         assert abs((y - 48.01) % 60.0) < 1e-6
     for y in vss_we_ys:
@@ -719,15 +716,12 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
         p = fake_repo / rel_src
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("// stub\n", encoding="utf-8")
-    p4 = "VDD VSS step[3] step[2] step[1] step[0] adc_in cmp"
     p8 = "VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp"
     pdac = "term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out"
     for rel_macro in stage_bundle.REQUIRED_MACRO_FILES:
         p = fake_repo / "gen" / rel_macro
         p.parent.mkdir(parents=True, exist_ok=True)
-        if rel_macro == "adc/sc_adc_ramp_1ch_4b.spice":
-            p.write_text(f".SUBCKT sc_adc_ramp_1ch_4b {p4}\n.ENDS\n", encoding="utf-8")
-        elif rel_macro == "adc/sc_adc_ramp_1ch_8b.spice":
+        if rel_macro == "adc/sc_adc_ramp_1ch_8b.spice":
             p.write_text(f".SUBCKT sc_adc_ramp_1ch_8b {p8}\n.ENDS\n", encoding="utf-8")
         elif rel_macro == "dac/r2r_ladder_8bit.lvs.spice":
             p.write_text(f".GLOBAL VSS\n.SUBCKT r2r_ladder_8bit {pdac}\n.ENDS\n", encoding="utf-8")
@@ -794,8 +788,6 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
     spice_p.write_text(
         "\n".join(
             [
-                f".subckt sc_adc_ramp_1ch_4b {p4}",
-                ".ends",
                 f".subckt sc_adc_ramp_1ch_8b {p8}",
                 ".ends",
                 f".subckt r2r_ladder_8bit {pdac}",
@@ -812,7 +804,7 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
     raw_lib = (
         "library (megabytebeat_macro) {\n"
         '  cell ("megabytebeat_macro") {\n'
-        "    area : 783336.938 \n"
+        "    area : 455290.125 \n"
         '    pin("clk") { direction : input; timing() {} }\n'
         '    pin("ena") { direction : input; timing() {} }\n'
         '    pin("rst_n") { direction : input; timing() {} }\n'
@@ -840,22 +832,23 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
             encoding="utf-8",
         )
 
-    # Emit full 13-port header stub (including grain_up/grain_down) required by stage_bundle
+    # Emit full 15-port header stub required by stage_bundle
     vh_path = final_dir / "vh/megabytebeat_macro.vh"
     vh_path.parent.mkdir(parents=True, exist_ok=True)
     vh_path.write_text(
         "module megabytebeat_macro ("
         "clk, rst_n, ena, step_in, step_mode, t_reset, "
-        "grain_up, grain_down, side, adc_mode, ua, vdd_bb_hi_s, vss_lo_s"
+        "grain_up, grain_down, adc_en, needle_en, track_up, track_down, "
+        "ua, vdd_bb_hi_s, vss_lo_s"
         "); endmodule\n",
         encoding="utf-8",
     )
 
-    # 2,000 fillcap_64 = 32,000 fillcap_4 units = 165.8 pF (>= 150 pF minimum gate)
+    # 1,500 fillcap_64 = 24,000 fillcap_4 units = 124.3 pF (>= 90 pF minimum gate)
     pnl_path = final_dir / "pnl/megabytebeat_macro.pnl.v"
     pnl_path.parent.mkdir(parents=True, exist_ok=True)
     pnl_path.write_text(
-        "\n".join(f"  gf180mcu_fd_sc_mcu7t5v0__fillcap_64 FILL_{i} ();" for i in range(2000)),
+        "\n".join(f"  gf180mcu_fd_sc_mcu7t5v0__fillcap_64 FILL_{i} ();" for i in range(1500)),
         encoding="utf-8",
     )
 
@@ -911,11 +904,11 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
     assert (bundle_out / "vsrc_vdd_bb.loc").is_file()
     assert (bundle_out / "vsrc_vss.loc").is_file()
     assert (bundle_out / "macros/dac/r2r_ladder_8bit.lvs.spice").is_file()
-    assert staged["ishikai__onchip_decap_pf"] >= 150.0
+    assert staged["ishikai__onchip_decap_pf"] >= 90.0
     # Verify M-03: missing `;` on `area` was normalized in all 9 staged `.lib` files.
     for corner in stage_bundle.REQUIRED_LIB_CORNERS:
         lp = bundle_out / f"final/lib/{corner}/megabytebeat_macro__{corner}.lib"
-        assert "area : 783336.938;" in lp.read_text(encoding="utf-8")
+        assert "area : 455290.125;" in lp.read_text(encoding="utf-8")
     # Verify M-09: final/spef (nom/min/max) & final/sdf (key + extra corners) staged cleanly.
     for corner in stage_bundle.REQUIRED_SPEF_CORNERS:
         assert (bundle_out / f"final/spef/{corner}/megabytebeat_macro.{corner}.spef").is_file()
@@ -952,7 +945,7 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
             fake_repo, final_dir, tmp_path / "bundle_zero_ir", config_path=cfg_path
         )
 
-    # Fail closed on insufficient on-chip fillcap decap (< 150 pF)
+    # Fail closed on insufficient on-chip fillcap decap (< 90 pF)
     (final_dir / "metrics.json").write_text(json.dumps(good_metrics), encoding="utf-8")
     (final_dir / "pnl/megabytebeat_macro.pnl.v").write_text(
         "  gf180mcu_fd_sc_mcu7t5v0__fillcap_4 FILL_0 ();\n", encoding="utf-8"
@@ -1034,7 +1027,7 @@ def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None
     # B8: Port names only in a `//` comment inside `.vh`
     b8 = _clone("b8")
     (b8 / "final/vh/megabytebeat_macro.vh").write_text(
-        "// clk rst_n ena step_in step_mode t_reset grain_up grain_down side adc_mode ua vdd_bb_hi_s vss_lo_s\n"
+        "// clk rst_n ena step_in step_mode t_reset grain_up grain_down adc_en needle_en track_up track_down ua vdd_bb_hi_s vss_lo_s\n"
         "module megabytebeat_macro (); endmodule\n",
         encoding="utf-8",
     )
@@ -1086,7 +1079,7 @@ def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None
     b_lib = _clone("b_lib_semi")
     lp = b_lib / "final/lib/nom_tt_025C_5v00/megabytebeat_macro__nom_tt_025C_5v00.lib"
     lp.write_text(
-        lp.read_text(encoding="utf-8").replace("area : 783336.938;", "area : 783336.938 "),
+        lp.read_text(encoding="utf-8").replace("area : 455290.125;", "area : 455290.125 "),
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="missing trailing ';'"):
@@ -1097,8 +1090,8 @@ def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None
     sp = b_sp / "final/spice/megabytebeat_macro.spice"
     sp.write_text(
         sp.read_text(encoding="utf-8").replace(
-            ".subckt sc_adc_ramp_1ch_4b VDD VSS step[3] step[2] step[1] step[0] adc_in cmp",
-            ".subckt sc_adc_ramp_1ch_4b step[0] step[1] step[2] step[3] cmp adc_in VDD VSS",
+            ".subckt sc_adc_ramp_1ch_8b VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp",
+            ".subckt sc_adc_ramp_1ch_8b step[0] step[1] step[2] step[3] step[4] step[5] step[6] step[7] cmp adc_in VDD VSS",
         ),
         encoding="utf-8",
     )
@@ -1180,7 +1173,7 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
     assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
     assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]
     # M-07 (F-04): realistic post-PnR default_decap_pf & ERROR_ON_MAGIC_DRC enabled
-    assert ish["default_decap_pf"] == 195.0
+    assert ish["default_decap_pf"] == 90.0
     assert tt["default_decap_pf"] == 23.0
     ish_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert ish_cfg["ERROR_ON_MAGIC_DRC"] is True

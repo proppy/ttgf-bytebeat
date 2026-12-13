@@ -33,7 +33,7 @@ pub proc MegaBytebeatTT {
     dac_s: chan<u1[2]> out,
     uo_s: chan<u8> out,
     uio_s: chan<u8> out,
-    adc: adc_ramp::AdcState<u32:4, false>,
+    adc: adc_ramp::AdcState<u32:4, u32:4, false>,
     state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>,
 }
 
@@ -63,7 +63,7 @@ impl MegaBytebeatTT {
             dac_s,
             uo_s,
             uio_s,
-            adc: adc_ramp::AdcState<u32:4, false>::new(),
+            adc: adc_ramp::AdcState<u32:4, u32:4, false>::new(),
             state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>::new(),
         }
     }

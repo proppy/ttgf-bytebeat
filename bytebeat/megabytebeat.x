@@ -218,7 +218,7 @@ impl MegaBytebeatState {
     }
 }
 
-// Target-agnostic direct 1:1 synthesizer composing `adc_ramp::AdcState<u32:4, false>`,
+// Target-agnostic direct 1:1 synthesizer composing `adc_ramp::AdcState<u32:4, u32:4, false>`,
 // `MegaBytebeatState<N_TRACKS, false>`, and `N_TRACKS` R-2R DACs in a single 1-stage proc.
 pub proc MegaBytebeat<N_TRACKS: u32> {
     en_r: chan<bool> in,
@@ -228,7 +228,7 @@ pub proc MegaBytebeat<N_TRACKS: u32> {
     adc_in_r: chan<u4[4]> in,
     pcm_s: chan<u8[N_TRACKS]> out,
     dac_s: chan<u1[N_TRACKS]> out,
-    adc: adc_ramp::AdcState<u32:4, false>,
+    adc: adc_ramp::AdcState<u32:4, u32:4, false>,
     state: MegaBytebeatState<N_TRACKS, false>,
 }
 
@@ -250,7 +250,7 @@ impl MegaBytebeat {
             adc_in_r,
             pcm_s,
             dac_s,
-            adc: adc_ramp::AdcState<u32:4, false>::new(),
+            adc: adc_ramp::AdcState<u32:4, u32:4, false>::new(),
             state: MegaBytebeatState<N_TRACKS, false>::new(),
         }
     }

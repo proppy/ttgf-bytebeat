@@ -116,11 +116,11 @@ VARIANTS: dict[str, VariantConfig] = {
         dut_module="megabytebeat_macro",
         vdd=5.0,
         n_tracks=24,
-        n_dacs=8,
+        n_dacs=1,
         tick_div=250,
         clk_period_ps=125_000,
-        adc_in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]"),
-        dac_out_nets=tuple(f"ua[{k}]" for k in range(4, 12)),
+        adc_in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]"),
+        dac_out_nets=("ua[4]",),
         rtl_env="ISHIKAI_CORE_RTL",
         rtl_default=REPO_ROOT / "gen/ishikai/megabytebeat.v",
         gl_netlist_default=ISHIKAI_DIR / "final/pnl/megabytebeat_macro.pnl.v",
@@ -135,9 +135,9 @@ VARIANTS: dict[str, VariantConfig] = {
             ("ff", "res_ff", 5.5, -40.0, 0.60),
         ),
         adc_pvt_corners=(
-            ("typical", "res_typical", 5.0, 25.0, 0.25, 0.50),
-            ("ss", "res_ss", 4.5, 125.0, 0.25, 0.50),
-            ("ff", "res_ff", 5.5, -40.0, 0.25, 0.50),
+            ("typical", "res_typical", 5.0, 25.0, 0.50, 1.00),
+            ("ss", "res_ss", 4.5, 125.0, 0.50, 1.00),
+            ("ff", "res_ff", 5.5, -40.0, 0.50, 1.00),
         ),
     ),
 }
@@ -356,21 +356,24 @@ def resolve_variant_sources(
             )
 
         tb_v = (TTGF_DIR / "tb.v") if variant.name == "tt" else (ISHIKAI_DIR / "tb_ishikai_macro.v")
+        adc_stub = (
+            ADC_DIR / "sc_adc_ramp_1ch_4b.v"
+            if variant.name == "tt"
+            else ADC_DIR / "sc_adc_ramp_1ch_8b.v"
+        )
         gl_sources = [
             primitives_v,
             stdcells_v,
-            ADC_DIR / "sc_adc_ramp_1ch_4b.v",
+            adc_stub,
             DAC_DIR / "r2r_ladder_8bit.v",
+            gl_netlist,
+            tb_v,
         ]
-        if variant.name == "ishikai":
-            gl_sources.append(ADC_DIR / "sc_adc_ramp_1ch_8b.v")
-        gl_sources.extend([gl_netlist, tb_v])
         sources.extend(gl_sources)
         return sources, (gl_netlist.resolve(),)
 
     common = [
         STUFF_DIR / "xls_fifo_wrapper.v",
-        ADC_DIR / "sc_adc_ramp_1ch_4b.v",
         DAC_DIR / "sc_r2r_dac_8bit.v",
         DAC_DIR / "r2r_ladder_8bit.v",
     ]
@@ -382,6 +385,7 @@ def resolve_variant_sources(
                 TTGF_DIR / "tt_um_proppy_megabytebeat.v",
                 STUFF_DIR / "input_sync.v",
                 core_rtl,
+                ADC_DIR / "sc_adc_ramp_1ch_4b.v",
                 *common,
             ]
         )

@@ -107,7 +107,7 @@ if { $::env(PDN_CORE_RING) == 1 } {
 define_pdn_grid \
     -macro \
     -name adc_macro \
-    -cells "sc_adc_ramp_1ch_4b sc_adc_ramp_1ch_8b" \
+    -cells "sc_adc_ramp_1ch_8b" \
     -starts_with POWER \
     -halo "$::env(PDN_HORIZONTAL_HALO) $::env(PDN_VERTICAL_HALO)"
 

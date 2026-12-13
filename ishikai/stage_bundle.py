@@ -32,17 +32,11 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),
     ("gen/ishikai/megabytebeat.v", "megabytebeat.v"),
     ("dac/r2r_ladder_8bit.v", "r2r_ladder_8bit.v"),
-    ("adc/sc_adc_ramp_1ch_4b.v", "sc_adc_ramp_1ch_4b.v"),
     ("adc/sc_adc_ramp_1ch_8b.v", "sc_adc_ramp_1ch_8b.v"),
     ("dac/sc_r2r_dac_8bit.v", "sc_r2r_dac_8bit.v"),
 )
 
 REQUIRED_MACRO_FILES = (
-    "adc/sc_adc_ramp_1ch_4b.gds",
-    "adc/sc_adc_ramp_1ch_4b.lef",
-    "adc/sc_adc_ramp_1ch_4b.lib",
-    "adc/sc_adc_ramp_1ch_4b.spice",
-    "adc/sc_adc_ramp_1ch_4b.pex.spice",
     "adc/sc_adc_ramp_1ch_8b.gds",
     "adc/sc_adc_ramp_1ch_8b.lef",
     "adc/sc_adc_ramp_1ch_8b.lib",
@@ -129,8 +123,10 @@ EXPECTED_VH_PORTS = (
     "t_reset",
     "grain_up",
     "grain_down",
-    "side",
-    "adc_mode",
+    "adc_en",
+    "needle_en",
+    "track_up",
+    "track_down",
     "ua",
     "vdd_bb_hi_s",
     "vss_lo_s",
@@ -249,7 +245,6 @@ def validate_spice_macro_port_parity(bundle_dir: Path) -> list[str]:
     top_subckts = parse_spice_subckts(final_spice.read_text(encoding="utf-8", errors="replace"))
     errors: list[str] = []
     macro_specs = (
-        ("sc_adc_ramp_1ch_4b", (bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice",)),
         ("sc_adc_ramp_1ch_8b", (bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice",)),
         (
             "r2r_ladder_8bit",

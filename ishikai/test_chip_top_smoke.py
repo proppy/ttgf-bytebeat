@@ -9,9 +9,9 @@ bundle:
   2. Hierarchical SPICE port-order & port-count parity (`final/spice/megabytebeat_macro.spice`
      vs `macros/*/*.spice`) and clean `ngspice -b` link/parse after replacing empty analog
      macro blackbox stubs with the real macro subcircuits.
-  3. KLayout GDS merge into a mock `chip_top` cell (`960 x 960 um`, 0 empty/unresolved child
-     cells) and LEF pin-edge contract (`0` North pins, exact South/West/East signal pins
-     including `grain_up`/`grain_down`, and `VDD_BB`/`VSS` on both `Metal4` and `Metal5`).
+  3. KLayout GDS merge into a mock `chip_top` cell (`896.00 x 760.48 um`, 0 empty/unresolved child
+     cells) and LEF pin-edge contract (`0` West/East signal pins, exact North digital pins
+     and South `ua[5:0]` analog pins, and `VDD_BB`/`VSS` on both `Metal4` and `Metal5`).
   4. Verilog `.vh` / `.nl.v` / `.pnl.v` compilation inside `ishikai/tb_chip_top_smoke.v`
      (with and without `-DUSE_POWER_PINS`) via `verilator --lint-only` and `iverilog -Wall`.
 
@@ -39,41 +39,32 @@ from ishikai import stage_bundle  # noqa: E402
 from stuff import analog, gf180  # noqa: E402
 
 CHIP_TOP_WRAPPER_V = ISHIKAI_DIR / "tb_chip_top_smoke.v"
+MACRO_W_UM = 896.00
+MACRO_H_UM = 760.48
 
-EXPECTED_SOUTH_PINS: frozenset[str] = frozenset(
+EXPECTED_NORTH_PINS: frozenset[str] = frozenset(
     {
         "clk",
         "rst_n",
         "ena",
-        "vdd_bb_hi_s",
-        "vss_lo_s",
         "step_in",
         "step_mode",
         "t_reset",
         "grain_up",
         "grain_down",
+        "vdd_bb_hi_s",
+        "vss_lo_s",
+        "adc_en",
+        "needle_en",
+        "track_up",
+        "track_down",
     }
 )
-EXPECTED_WEST_PINS: frozenset[str] = frozenset(
-    {
-        *(f"ua[{i}]" for i in range(4)),
-        *(f"ua[{i}]" for i in range(12, 16)),
-        "adc_mode[0]",
-        "adc_mode[1]",
-    }
-)
-EXPECTED_EAST_PINS: frozenset[str] = frozenset(
-    {
-        *(f"ua[{i}]" for i in range(4, 12)),
-        "side[0]",
-        "side[1]",
-    }
-)
+EXPECTED_SOUTH_PINS: frozenset[str] = frozenset(f"ua[{i}]" for i in range(6))
 
 ANALOG_MACRO_EXPECTED_INSTANCES: dict[str, int] = {
-    "sc_adc_ramp_1ch_4b": 4,
-    "sc_adc_ramp_1ch_8b": 4,
-    "r2r_ladder_8bit": 8,
+    "sc_adc_ramp_1ch_8b": 5,
+    "r2r_ladder_8bit": 1,
 }
 
 
@@ -195,7 +186,6 @@ def check_hierarchical_spice_bundle(
     top_subckts = stage_bundle.parse_spice_subckts(top_text)
 
     macro_paths = {
-        "sc_adc_ramp_1ch_4b": bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice",
         "sc_adc_ramp_1ch_8b": bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice",
         "r2r_ladder_8bit": bundle_dir / "macros/dac/r2r_ladder_8bit.lvs.spice",
     }
@@ -249,7 +239,7 @@ def check_hierarchical_spice_bundle(
             raise AssertionError("ngspice not found on PATH for strict hierarchical SPICE smoke")
         return
 
-    # Strip the 3 empty analog macro blackbox stubs, include the real macro SPICE files, and
+    # Strip the 2 empty analog macro blackbox stubs, include the real macro SPICE files, and
     # provide lightweight syntax-stub models for any GF180 stdcells/resistors referenced inside
     # the macros that are not already stubbed in `final/spice` so ngspice parses and links the
     # full hierarchy in < 3 s without redefinition or port-count errors.
@@ -384,7 +374,7 @@ def _parse_lef_macro(lef_text: str) -> tuple[tuple[float, float], dict[str, dict
 
 
 def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
-    """Verify KLayout GDS merge into mock `chip_top` (960x960, 0 empty cells) & LEF pin edges."""
+    """Verify KLayout GDS merge into mock `chip_top` (896.00x760.48, 0 empty cells) & LEF pin edges."""
     import klayout.db as kdb
 
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -402,8 +392,9 @@ def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
     chip_top.insert(kdb.CellInstArray(macro_cell.cell_index(), kdb.Trans(0, 0)))
 
     bbox = chip_top.dbbox()
-    assert abs(bbox.width() - 960.0) <= 0.1 and abs(bbox.height() - 960.0) <= 0.1, (
-        f"Expected 960x960 um merged chip_top bbox, got {bbox.width():.3f} x {bbox.height():.3f} um"
+    assert abs(bbox.width() - MACRO_W_UM) <= 0.1 and abs(bbox.height() - MACRO_H_UM) <= 0.1, (
+        f"Expected {MACRO_W_UM}x{MACRO_H_UM} um merged chip_top bbox, "
+        f"got {bbox.width():.3f} x {bbox.height():.3f} um"
     )
 
     empty_cells = [
@@ -418,7 +409,9 @@ def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
 
     # 3b. LEF pin-edge & power-layer contract cross-checked against `.vh` ports.
     (w, h), lef_pins = _parse_lef_macro(lef_path.read_text(encoding="utf-8"))
-    assert abs(w - 960.0) <= 1e-3 and abs(h - 960.0) <= 1e-3, f"LEF SIZE {w}x{h} != 960x960"
+    assert abs(w - MACRO_W_UM) <= 1e-3 and abs(h - MACRO_H_UM) <= 1e-3, (
+        f"LEF SIZE {w}x{h} != {MACRO_W_UM}x{MACRO_H_UM}"
+    )
 
     vh_ports = stage_bundle._parse_vh_module_ports(
         vh_path.read_text(encoding="utf-8"), "megabytebeat_macro"
@@ -426,7 +419,7 @@ def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
     for port in stage_bundle.EXPECTED_VH_PORTS:
         assert port in vh_ports, f"megabytebeat_macro.vh missing expected port {port}"
 
-    all_expected_sig = EXPECTED_SOUTH_PINS | EXPECTED_WEST_PINS | EXPECTED_EAST_PINS
+    all_expected_sig = EXPECTED_NORTH_PINS | EXPECTED_SOUTH_PINS
     missing_lef = sorted(all_expected_sig - set(lef_pins))
     assert not missing_lef, f"LEF missing expected signal pins: {missing_lef}"
 
@@ -434,25 +427,24 @@ def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
         pinfo = lef_pins[pname]
         assert pinfo["rects"], f"LEF PIN {pname} has no RECTs"
         for x0, y0, x1, y1 in pinfo["rects"]:
-            assert y1 < h - 1.0, (
-                f"Forbidden North-edge pin detected: {pname} rect={(x0, y0, x1, y1)}"
+            assert x0 > 1.0 and x1 < w - 1.0, (
+                f"Forbidden West/East-edge pin detected: {pname} rect={(x0, y0, x1, y1)}"
             )
-            if pname in EXPECTED_SOUTH_PINS:
+            if pname in EXPECTED_NORTH_PINS:
+                assert y1 >= h - 1.0, f"North pin {pname} not on North edge: {(x0, y0, x1, y1)}"
+                assert "Metal2" in pinfo["layers"], f"North pin {pname} expected on Metal2"
+            elif pname in EXPECTED_SOUTH_PINS:
                 assert y0 <= 1.0, f"South pin {pname} not on South edge: {(x0, y0, x1, y1)}"
                 assert "Metal2" in pinfo["layers"], f"South pin {pname} expected on Metal2"
-            elif pname in EXPECTED_WEST_PINS:
-                assert x0 <= 1.0, f"West pin {pname} not on West edge: {(x0, y0, x1, y1)}"
-                assert "Metal3" in pinfo["layers"], f"West pin {pname} expected on Metal3"
-            elif pname in EXPECTED_EAST_PINS:
-                assert x1 >= w - 1.0, f"East pin {pname} not on East edge: {(x0, y0, x1, y1)}"
-                assert "Metal3" in pinfo["layers"], f"East pin {pname} expected on Metal3"
 
-    # Reject any unexpected stray North signal pin.
+    # Reject any unexpected stray West/East signal pin.
     for pname, pinfo in lef_pins.items():
         if pinfo["use"] in ("POWER", "GROUND"):
             continue
         for x0, y0, x1, y1 in pinfo["rects"]:
-            assert y1 < h - 1.0, f"Unexpected North signal pin {pname}: {(x0, y0, x1, y1)}"
+            assert x0 > 1.0 and x1 < w - 1.0, (
+                f"Unexpected West/East signal pin {pname}: {(x0, y0, x1, y1)}"
+            )
 
     for pg_name, pg_use in (("VDD_BB", "POWER"), ("VSS", "GROUND")):
         assert pg_name in lef_pins, f"LEF missing power/ground PIN {pg_name}"
@@ -554,7 +546,6 @@ def check_verilog_compile_bundle(
         return
 
     macro_stubs = [
-        bundle_dir / "src" / "sc_adc_ramp_1ch_4b.v",
         bundle_dir / "src" / "sc_adc_ramp_1ch_8b.v",
         bundle_dir / "src" / "r2r_ladder_8bit.v",
     ]
@@ -624,7 +615,7 @@ library (megabytebeat_macro) {
   pulling_resistance_unit : "1ohm";
   leakage_power_unit : "1pW";
   cell ("megabytebeat_macro") {
-    area : 783336.938;
+    area : 455290.125;
     is_macro_cell : true;
     pin("clk") {
       direction : input;
@@ -666,13 +657,8 @@ library (megabytebeat_macro) {
         (cdir / f"megabytebeat_macro__{corner}.lib").write_text(lib_template, encoding="utf-8")
 
     # 2. Matching macro SPICE + top-level `final/spice/megabytebeat_macro.spice`.
-    p4 = "VDD VSS step[3] step[2] step[1] step[0] adc_in cmp"
     p8 = "VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp"
     pdac = "term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out"
-    (bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice").write_text(
-        f".SUBCKT sc_adc_ramp_1ch_4b {p4}\nR0 adc_in cmp 1k\n.ENDS sc_adc_ramp_1ch_4b\n",
-        encoding="utf-8",
-    )
     (bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice").write_text(
         f".SUBCKT sc_adc_ramp_1ch_8b {p8}\nR0 adc_in cmp 1k\n.ENDS sc_adc_ramp_1ch_8b\n",
         encoding="utf-8",
@@ -689,19 +675,17 @@ library (megabytebeat_macro) {
         encoding="utf-8",
     )
 
+    adc8_ua = (0, 1, 2, 3, 5)
     x_calls = [
-        *(f"XADC4_{i} VDD_BB VSS s3 s2 s1 s0 ua[{i}] c4_{i} sc_adc_ramp_1ch_4b" for i in range(4)),
         *(
-            f"XADC8_{i} VDD_BB VSS s7 s6 s5 s4 s3 s2 s1 s0 ua[{12 + i}] c8_{i} sc_adc_ramp_1ch_8b"
-            for i in range(4)
+            f"XADC8_{i} VDD_BB VSS s7 s6 s5 s4 s3 s2 s1 s0 ua[{ua_i}] c8_{i} sc_adc_ramp_1ch_8b"
+            for i, ua_i in enumerate(adc8_ua)
         ),
-        *(f"XDAC_{i} VSS d7 d6 d5 d4 d3 d2 d1 d0 ua[{4 + i}] r2r_ladder_8bit" for i in range(8)),
+        "XDAC_0 VSS d7 d6 d5 d4 d3 d2 d1 d0 ua[4] r2r_ladder_8bit",
     ]
     (final_dir / "spice/megabytebeat_macro.spice").write_text(
         "\n".join(
             [
-                f".subckt sc_adc_ramp_1ch_4b {p4}",
-                ".ends",
                 f".subckt sc_adc_ramp_1ch_8b {p8}",
                 ".ends",
                 f".subckt r2r_ladder_8bit {pdac}",
@@ -715,14 +699,14 @@ library (megabytebeat_macro) {
         encoding="utf-8",
     )
 
-    # 3. Valid 960x960 um GDS + matching LEF with 0 North pins & Metal4/Metal5 PG pins.
+    # 3. Valid 896.00x760.48 um GDS + matching LEF with 0 West/East signal pins & Metal4/Metal5 PG pins.
     layout = kdb.Layout()
     layout.dbu = 0.001
     top = layout.create_cell("megabytebeat_macro")
-    sub = layout.create_cell("sc_adc_ramp_1ch_4b")
+    sub = layout.create_cell("sc_adc_ramp_1ch_8b")
     lyr_m1 = layout.layer(34, 0)
     sub.shapes(lyr_m1).insert(kdb.DBox(0.0, 0.0, 10.0, 10.0))
-    top.shapes(lyr_m1).insert(kdb.DBox(0.0, 0.0, 960.0, 960.0))
+    top.shapes(lyr_m1).insert(kdb.DBox(0.0, 0.0, MACRO_W_UM, MACRO_H_UM))
     top.insert(kdb.CellInstArray(sub.cell_index(), kdb.Trans(100000, 100000)))
     layout.write(str(final_dir / "gds/megabytebeat_macro.gds"))
 
@@ -730,41 +714,29 @@ library (megabytebeat_macro) {
         "VERSION 5.8 ;",
         "MACRO megabytebeat_macro",
         "  CLASS BLOCK ;",
-        "  SIZE 960.000 BY 960.000 ;",
+        f"  SIZE {MACRO_W_UM:.3f} BY {MACRO_H_UM:.3f} ;",
     ]
-    for idx, pname in enumerate(sorted(EXPECTED_SOUTH_PINS)):
-        x = 50.0 + idx * 90.0
+    for idx, pname in enumerate(sorted(EXPECTED_NORTH_PINS)):
+        x = 50.0 + idx * 45.0
         lef_lines += [
             f"  PIN {pname}",
             "    DIRECTION INPUT ;",
             "    USE SIGNAL ;",
             "    PORT",
             "      LAYER Metal2 ;",
+            f"        RECT {x:.3f} {MACRO_H_UM - 0.56:.3f} {x + 0.56:.3f} {MACRO_H_UM:.3f} ;",
+            "    END",
+            f"  END {pname}",
+        ]
+    for idx, pname in enumerate(sorted(EXPECTED_SOUTH_PINS)):
+        x = 70.0 + idx * 100.0
+        lef_lines += [
+            f"  PIN {pname}",
+            "    DIRECTION INOUT ;",
+            "    USE SIGNAL ;",
+            "    PORT",
+            "      LAYER Metal2 ;",
             f"        RECT {x:.3f} 0.000 {x + 0.56:.3f} 0.560 ;",
-            "    END",
-            f"  END {pname}",
-        ]
-    for idx, pname in enumerate(sorted(EXPECTED_WEST_PINS)):
-        y = 50.0 + idx * 90.0
-        lef_lines += [
-            f"  PIN {pname}",
-            "    DIRECTION INOUT ;",
-            "    USE SIGNAL ;",
-            "    PORT",
-            "      LAYER Metal3 ;",
-            f"        RECT 0.000 {y:.3f} 0.560 {y + 0.56:.3f} ;",
-            "    END",
-            f"  END {pname}",
-        ]
-    for idx, pname in enumerate(sorted(EXPECTED_EAST_PINS)):
-        y = 50.0 + idx * 90.0
-        lef_lines += [
-            f"  PIN {pname}",
-            "    DIRECTION INOUT ;",
-            "    USE SIGNAL ;",
-            "    PORT",
-            "      LAYER Metal3 ;",
-            f"        RECT 959.440 {y:.3f} 960.000 {y + 0.56:.3f} ;",
             "    END",
             f"  END {pname}",
         ]
@@ -775,9 +747,9 @@ library (megabytebeat_macro) {
             f"    USE {pg_use} ;",
             "    PORT",
             "      LAYER Metal4 ;",
-            "        RECT 20.000 20.000 28.000 940.000 ;",
+            f"        RECT 20.000 20.000 28.000 {MACRO_H_UM - 20.0:.3f} ;",
             "      LAYER Metal5 ;",
-            "        RECT 20.000 46.010 940.000 50.010 ;",
+            f"        RECT 20.000 46.010 {MACRO_W_UM - 20.0:.3f} 50.010 ;",
             "    END",
             f"  END {pg_name}",
         ]
@@ -800,9 +772,11 @@ module megabytebeat_macro (
     input  t_reset,
     input  grain_up,
     input  grain_down,
-    input  [1:0] side,
-    input  [1:0] adc_mode,
-    inout  [15:0] ua,
+    input  adc_en,
+    input  needle_en,
+    input  track_up,
+    input  track_down,
+    inout  [5:0] ua,
     output vdd_bb_hi_s,
     output vss_lo_s
 );
@@ -854,7 +828,7 @@ def test_chip_top_smoke_catches_liberty_missing_semicolon(tmp_path: Path) -> Non
     bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_lib_bundle")
     target = bundle / "final/lib/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.lib"
     target.write_text(
-        target.read_text(encoding="utf-8").replace("area : 783336.938;", "area : 783336.938 "),
+        target.read_text(encoding="utf-8").replace("area : 455290.125;", "area : 455290.125 "),
         encoding="utf-8",
     )
     with pytest.raises(AssertionError, match="missing trailing ';'"):
@@ -867,37 +841,40 @@ def test_chip_top_smoke_catches_spice_port_order_and_count_mismatch(tmp_path: Pa
     top_spice = bundle / "final/spice/megabytebeat_macro.spice"
     top_spice.write_text(
         top_spice.read_text(encoding="utf-8").replace(
-            ".subckt sc_adc_ramp_1ch_4b VDD VSS step[3] step[2] step[1] step[0] adc_in cmp",
-            ".subckt sc_adc_ramp_1ch_4b step[0] step[1] step[2] step[3] cmp adc_in VDD VSS",
+            ".subckt sc_adc_ramp_1ch_8b VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp",
+            ".subckt sc_adc_ramp_1ch_8b step[0] step[1] step[2] step[3] step[4] step[5] step[6] step[7] cmp adc_in VDD VSS",
         ),
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match="sc_adc_ramp_1ch_4b"):
+    with pytest.raises(AssertionError, match="sc_adc_ramp_1ch_8b"):
         check_hierarchical_spice_bundle(bundle, tmp_path / "spice", run_ngspice=False)
 
 
-def test_chip_top_smoke_catches_north_pin_and_missing_metal5_pg(tmp_path: Path) -> None:
-    """Negative test: stray North signal pin or missing Metal5 on `VDD_BB` must fail loudly."""
+def test_chip_top_smoke_catches_side_pin_and_missing_metal5_pg(tmp_path: Path) -> None:
+    """Negative test: stray West/East signal pin or missing Metal5 on `VDD_BB` must fail loudly."""
     bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_lef_bundle")
     lef_path = bundle / "final/lef/megabytebeat_macro.lef"
     orig_lef = lef_path.read_text(encoding="utf-8")
 
-    # Stray North pin
+    # Stray West pin
     lef_path.write_text(
         orig_lef.replace(
             "END megabytebeat_macro",
-            "  PIN stray_north\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    PORT\n"
-            "      LAYER Metal2 ;\n        RECT 100.000 959.440 100.560 960.000 ;\n"
-            "    END\n  END stray_north\nEND megabytebeat_macro",
+            "  PIN stray_west\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    PORT\n"
+            "      LAYER Metal3 ;\n        RECT 0.000 300.000 0.560 300.560 ;\n"
+            "    END\n  END stray_west\nEND megabytebeat_macro",
         ),
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match="North"):
-        check_lef_gds_merge_bundle(bundle, tmp_path / "gds_north")
+    with pytest.raises(AssertionError, match="West/East"):
+        check_lef_gds_merge_bundle(bundle, tmp_path / "gds_west")
 
     # Missing Metal5 on VDD_BB
     lef_path.write_text(
-        orig_lef.replace("      LAYER Metal5 ;\n        RECT 20.000 46.010 940.000 50.010 ;\n", ""),
+        orig_lef.replace(
+            f"      LAYER Metal5 ;\n        RECT 20.000 46.010 {MACRO_W_UM - 20.0:.3f} 50.010 ;\n",
+            "",
+        ),
         encoding="utf-8",
     )
     with pytest.raises(AssertionError, match="Metal4/Metal5"):
@@ -941,7 +918,7 @@ def test_chip_top_smoke_strict_fails_closed_on_missing_artifacts(
         check_verilog_compile_bundle(bundle, tmp_path / "v_stubs", strict=True)
 
     # Create dummy stubs, leaving `.nl.v` / `.pnl.v` missing -> must fail on missing netlist.
-    for stub in ("sc_adc_ramp_1ch_4b.v", "sc_adc_ramp_1ch_8b.v", "r2r_ladder_8bit.v"):
+    for stub in ("sc_adc_ramp_1ch_8b.v", "r2r_ladder_8bit.v"):
         (bundle / "src" / stub).write_text("module _dummy; endmodule\n", encoding="utf-8")
     with pytest.raises(AssertionError, match="Missing staged gate netlist"):
         check_verilog_compile_bundle(bundle, tmp_path / "v_nl", strict=True)

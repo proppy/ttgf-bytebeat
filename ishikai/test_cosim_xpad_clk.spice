@@ -25,17 +25,16 @@ XPAD_CLK vdd_io vss_io pad_clk vss_io vss_io vdd_core vss_core clk_core gf180mcu
 * Reset held LOW 0..0.5us (ICG passes 8 MHz clock for sync reset), released HIGH at 0.55us
 V_RST rst_n_core 0 PWL(0 0.0  0.5u 0.0  0.55u 5.0)
 V_ENA ena_core   0 5.0
-V_MODE0 adc_mode_0_core 0 0.0
-V_MODE1 adc_mode_1_core 0 0.0
+V_ADC_EN adc_en_core 0 0.0
+V_NEEDLE_EN needle_en_core 0 0.0
+V_TRACK_UP track_up_core 0 0.0
+V_TRACK_DOWN track_down_core 0 0.0
 V_BPM bpm_core 0 0.0
-V_CMP0 cmp_a_0 0 0.0
-V_CMP1 cmp_a_1 0 0.0
-V_CMP2 cmp_a_2 0 0.0
-V_CMP3 cmp_a_3 0 0.0
 V_CMP8_0 cmp8_a_0 0 0.0
 V_CMP8_1 cmp8_a_1 0 0.0
 V_CMP8_2 cmp8_a_2 0 0.0
 V_CMP8_3 cmp8_a_3 0 0.0
+V_CMP8_4 cmp8_a_4 0 0.0
 
 .save v(jack_clk) v(pad_clk) v(clk_core) v(a_dbg_gclk) v(a_dbg_gclk_adc) v(vdd_core) v(vss_core)
 
