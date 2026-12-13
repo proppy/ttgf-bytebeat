@@ -142,14 +142,28 @@ def build_macro_specs(
     core_inst: str,
     adc8_verilog_path: Path | None = None,
     adc8_inst: str = "u_adc_ramp_8b",
+    *,
+    dac_ua_indices: tuple[int, ...] | None = None,
+    adc8_ua_indices: tuple[int, ...] | None = None,
 ) -> list[AnalogMacroSpec]:
-    """Return 4b ADC (`ua[0..3]`), DAC (`ua[4..11]`), and 8b ADC (`ua[12..15]`) macro specs."""
+    """Return 4b ADC, DAC, and 8b ADC macro specs with target `ua[k]` channel indices."""
     adc_paths = find_adc_macro_instances(verilog_path, core_inst=core_inst)
     dac_paths = find_dac_macro_instances(verilog_path, core_inst=core_inst)
     if adc8_verilog_path is not None:
         adc8_paths = find_adc8_macro_instances(adc8_verilog_path, adc8_inst=adc8_inst)
     else:
         adc8_paths = find_adc8_macro_instances(verilog_path, adc8_inst=core_inst)
+
+    if dac_ua_indices is not None and len(dac_ua_indices) != len(dac_paths):
+        raise RuntimeError(
+            f"Expected {len(dac_ua_indices)} DAC instances for ua indices {dac_ua_indices}, "
+            f"found {len(dac_paths)}"
+        )
+    if adc8_ua_indices is not None and len(adc8_ua_indices) != len(adc8_paths):
+        raise RuntimeError(
+            f"Expected {len(adc8_ua_indices)} 8-bit ADC instances for ua indices "
+            f"{adc8_ua_indices}, found {len(adc8_paths)}"
+        )
 
     specs: list[AnalogMacroSpec] = []
     for idx, path in enumerate(adc_paths):
@@ -166,11 +180,12 @@ def build_macro_specs(
         )
     offset = len(adc_paths)
     for idx, path in enumerate(dac_paths):
+        ua_idx = dac_ua_indices[idx] if dac_ua_indices is not None else (offset + idx)
         specs.append(
             AnalogMacroSpec(
                 cell=DAC_CELL_NAME,
                 path=path,
-                ua_idx=offset + idx,
+                ua_idx=ua_idx,
                 w=DAC_MACRO_W,
                 h=DAC_MACRO_H,
                 pin_x=DAC_OUT_PIN_X,
@@ -179,11 +194,12 @@ def build_macro_specs(
         )
     offset8 = offset + len(dac_paths)
     for idx, path in enumerate(adc8_paths):
+        ua_idx = adc8_ua_indices[idx] if adc8_ua_indices is not None else (offset8 + idx)
         specs.append(
             AnalogMacroSpec(
                 cell=ADC8_CELL_NAME,
                 path=path,
-                ua_idx=offset8 + idx,
+                ua_idx=ua_idx,
                 w=ADC8_MACRO_W,
                 h=ADC8_MACRO_H,
                 pin_x=ADC8_IN_PIN_X,

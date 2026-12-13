@@ -12,7 +12,7 @@ from __future__ import annotations
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
-from bytebeat.formulas import eval_tracks_24, eval_tracks_24_defaults
+from bytebeat.formulas import eval_ishikai_track, eval_tracks_24
 from stuff.harness import TopDutAdapter, TransportHarness, current_variant
 from stuff.runner import (
     INIT_PARAMS,
@@ -21,7 +21,6 @@ from stuff.runner import (
     is_sdf_mode,
     pack_tt_ui,
     run_cocotb_test,
-    side_dacs,
 )
 
 
@@ -46,22 +45,21 @@ def _assert_clamped_zero(dut, adapter: TopDutAdapter, variant: VariantConfig, la
         assert int(dut.uio_out.value) == 0x00, f"{label}: uio_out not 0"
         assert int(dut.uo_out.value) == 0x00, f"{label}: uo_out not 0"
         assert adapter.read_ua_msbs() == [0, 0], f"{label}: ua MSBs not 0"
+        assert adapter.adc.ladder_codes() == [0] * 4, f"{label}: 4b ADC ladders not 0"
     else:
         assert int(dut.vdd_bb_hi_s.value) == 1, f"{label}: vdd_bb_hi_s != 1"
         assert int(dut.vss_lo_s.value) == 0, f"{label}: vss_lo_s != 0"
-        if adapter.adc8 is not None:
-            assert adapter.adc8.ladder_codes() == [0] * 4, f"{label}: 8b ADC ladders not 0"
-    assert adapter.adc.ladder_codes() == [0] * 4, f"{label}: 4b ADC ladders not 0"
+        assert adapter.adc.ladder_codes() == [0] * 5, f"{label}: 5x 8b ADC ladders not 0"
     assert adapter.dac.codes() == [0] * variant.n_dacs, f"{label}: DAC codes not 0"
     assert adapter.dac.voltages() == [0.0] * variant.n_dacs, f"{label}: DAC voltages not 0"
 
 
-def _expected_default_dacs(variant: VariantConfig, t_idx: int) -> list[int]:
-    """Expected power-on DAC codes: `(t_idx, INIT_PARAMS)` on TT, canonical `adc_mode=00` on ISHI-KAI."""
+def _expected_default_dacs(variant: VariantConfig, t_idx: int, *, track: int = 2) -> list[int]:
+    """Expected power-on DAC codes: `(t_idx, INIT_PARAMS)` on TT, canonical Track 2 on ISHI-KAI."""
     if variant.name == "tt":
         exp_24 = eval_tracks_24(t_idx, *INIT_PARAMS)
         return [exp_24[2], exp_24[1]]
-    return side_dacs(eval_tracks_24_defaults(t_idx), 0)
+    return [eval_ishikai_track(t_idx, track, False)]
 
 
 def _assert_active_dacs(
@@ -90,19 +88,26 @@ async def cocotb_reset_and_standby(dut):
     """Verify `rst_n=0` clamp, `ena=0 -> 1` resume, and mid-run `rst_n=0 -> 1` recovery with zero X-latching."""
     variant = current_variant()
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=2, dac1_sel=1, side=0)
+    await adapter.init_in_reset(dac0_sel=2, dac1_sel=1)
     _assert_clamped_zero(dut, adapter, variant, "initial reset")
 
-    # Frame 2 (t=1, INIT_PARAMS) produces non-zero codes on both TT ([255, 1]) & ISHI-KAI ([0,1,255,...,144]).
-    exp_f2 = _expected_default_dacs(variant, 1)
+    # Frame 2 (t=1): non-zero on both TT ([255, 1]) & ISHI-KAI Track 2 untitleddroid ([255]).
+    exp_f2 = _expected_default_dacs(variant, 1, track=2)
     assert any(c != 0 for c in exp_f2)
 
-    adapter.adc.set_codes(list(INIT_PARAMS))
+    if variant.name == "tt":
+        adapter.adc.set_codes(list(INIT_PARAMS))
+    else:
+        adapter.adc.set_codes([0, 0, 0, 0, 0])
     adapter.adc.start()
     try:
         await adapter.release_reset(enable=True)
-        # 8 core ticks reaches Frame 2 (t=1): 2,000 clk cycles on ISHI-KAI (SDF-fast).
-        await adapter.wait_core_ticks(2 * SAMPLE_TICKS)
+        if variant.name == "tt":
+            await adapter.wait_core_ticks(2 * SAMPLE_TICKS)
+        else:
+            # Select Track 2 (untitleddroid, non-zero 255 at t=1) at t=0, then advance 1 frame -> t=1
+            await adapter.select_ishikai_track_at_t0(2)
+            await adapter.wait_core_ticks(SAMPLE_TICKS)
         await Timer(500, unit="ns")
         _assert_active_dacs(dut, adapter, variant, exp_f2, "active Frame 2")
 
@@ -115,8 +120,6 @@ async def cocotb_reset_and_standby(dut):
 
         # Standby recovery (`ena=0 -> 1`): verify zero-X bit-exact resumed output.
         if variant.name == "tt":
-            # TT ena=0 clamps outputs combinationally within the 31.25 us clock cycle;
-            # restoring ena=1 immediately recovers in-flight Frame 2 and keeps stepping cleanly.
             dut.ena.value = 1
             await Timer(500, unit="ns")
             _assert_active_dacs(dut, adapter, variant, exp_f2, "ena=1 in-flight Frame 2 recovery")
@@ -127,7 +130,7 @@ async def cocotb_reset_and_standby(dut):
                 dut, adapter, variant, _expected_default_dacs(variant, 2), "ena=1 resumed Frame 3"
             )
         else:
-            # ISHI-KAI ena=0 synchronously flushes core to Frame 0; ena=1 restarts cleanly from Frame 0 -> Frame 2.
+            # ISHI-KAI ena=0 synchronously flushes core to Frame 0 / base_track=0; ena=1 restarts cleanly.
             await adapter.set_ena(1)
             await adapter.wait_core_ticks(1)
             await Timer(500, unit="ns")
@@ -135,7 +138,13 @@ async def cocotb_reset_and_standby(dut):
                 dut, adapter, variant, [0] * variant.n_dacs, "ena=1 restart Frame 0"
             )
 
-            await adapter.wait_core_ticks(2 * SAMPLE_TICKS - 1)
+            # Re-select Track 2 cleanly after ena flush (note 1 tick already elapsed)
+            await FallingEdge(dut.clk)
+            dut.rst_n.value = 0
+            await ClockCycles(dut.clk, 4)
+            await adapter.release_reset(enable=True)
+            await adapter.select_ishikai_track_at_t0(2)
+            await adapter.wait_core_ticks(SAMPLE_TICKS)
             await Timer(500, unit="ns")
             _assert_active_dacs(dut, adapter, variant, exp_f2, "ena=1 restart Frame 2")
 
@@ -147,28 +156,39 @@ async def cocotb_reset_and_standby(dut):
         _assert_clamped_zero(dut, adapter, variant, "mid-run rst_n=0")
 
         await adapter.release_reset(enable=True)
-        await adapter.wait_core_ticks(1)
-        await Timer(500, unit="ns")
-        _assert_active_dacs(dut, adapter, variant, [0] * variant.n_dacs, "rst_n=1 restart Frame 0")
-
-        await adapter.wait_core_ticks(2 * SAMPLE_TICKS - 1)
-        await Timer(500, unit="ns")
-        _assert_active_dacs(dut, adapter, variant, exp_f2, "rst_n=1 restart Frame 2")
+        if variant.name == "tt":
+            await adapter.wait_core_ticks(1)
+            await Timer(500, unit="ns")
+            _assert_active_dacs(
+                dut, adapter, variant, [0] * variant.n_dacs, "rst_n=1 restart Frame 0"
+            )
+            await adapter.wait_core_ticks(2 * SAMPLE_TICKS - 1)
+            await Timer(500, unit="ns")
+            _assert_active_dacs(dut, adapter, variant, exp_f2, "rst_n=1 restart Frame 2")
+        else:
+            await adapter.select_ishikai_track_at_t0(2)
+            await adapter.wait_core_ticks(SAMPLE_TICKS)
+            await Timer(500, unit="ns")
+            _assert_active_dacs(dut, adapter, variant, exp_f2, "rst_n=1 restart Frame 2")
     finally:
         adapter.adc.stop()
 
 
 async def _run_ishikai_sdf_short_window(dut, variant: VariantConfig) -> None:
-    """Focused SDF GL check exercising /250, u_icg, 2-FF side sync, and `ena=0 -> 1` recovery."""
+    """Focused SDF GL check exercising /250, u_icg, track_up/down CDC, and `ena=0 -> 1` recovery."""
     async with TransportHarness(dut, variant) as h:
-        # 3 frames = 12 core ticks = 3,000 8 MHz clk cycles exercising Side A/B/Bonus.
-        for side in (0, 1, 2):
-            await h.run_ticks(4, side=side)
+        # Arm synchronizer (4 ticks), step Track 0 -> 1 -> 2, verify bit-exact non-zero audio.
+        await h.run_ticks(4)
+        await h.run_ticks(1, track_up=True)
+        await h.run_ticks(1)
+        await h.run_ticks(1, track_up=True)
+        await h.run_ticks(5)
+        assert h.base_track == 2
         _assert_outputs_resolvable(dut, variant)
         assert int(dut.vdd_bb_hi_s.value) == 1
         assert int(dut.vss_lo_s.value) == 0
 
-        # Deassert ena -> 1 flush pulse + full clamp of all 8 DACs & 8 ADCs, then bit-exact ena=1 recovery.
+        # Deassert ena -> 1 flush pulse + full clamp of 1 DAC & 5 ADCs, then bit-exact ena=1 recovery.
         await h.adapter.set_ena(0)
         await ClockCycles(dut.clk, 4)
         await Timer(500, unit="ns")
@@ -176,26 +196,94 @@ async def _run_ishikai_sdf_short_window(dut, variant: VariantConfig) -> None:
 
         await h.adapter.set_ena(1)
         h.reset_golden_state()
-        await h.run_ticks(2 * SAMPLE_TICKS + 1, side=0)
+        await h.run_ticks(2 * SAMPLE_TICKS + 1)
         _assert_outputs_resolvable(dut, variant)
+
+
+async def _run_ishikai_mixed_signal_8b(dut, variant: VariantConfig) -> None:
+    """19-pad ISHI-KAI end-to-end mixed-signal sweep: 5x 8b ADC, adc_en, needle_en, standby & reset."""
+    adapter = TopDutAdapter(dut, variant)
+    await adapter.init_in_reset(adc_en=True, needle_en=True)
+
+    # Needle code 9 -> semitone = ((9 * 60) + 128) >> 8 = 2 (Track 2 untitleddroid)
+    # CV vectors: nominal -> all-zero -> all-ones
+    cv_vecs = (
+        ((0x50, 0x10, 0x30, 0x20), 9, 2),  # Track 2 (untitleddroid)
+        ((0x00, 0x00, 0x00, 0x00), 17, 4),  # semitone=4 -> Track 4 (sierpinskiharmony)
+        ((0xFF, 0xFF, 0xFF, 0xFF), 9, 2),  # Track 2 at max 8-bit CV
+    )
+    adapter.adc.set_codes([*cv_vecs[0][0], cv_vecs[0][1]])
+    adapter.adc.start()
+    try:
+        await adapter.release_reset(enable=True)
+        tick = 0
+        t_val = 0
+
+        async def _advance(n_ticks: int) -> None:
+            nonlocal tick, t_val
+            for _ in range(n_ticks):
+                await RisingEdge(adapter.core_clk)
+                tick += 1
+                if (tick % 4) == 0:
+                    t_val = (t_val + 1) & 0xFFFFFFFF
+
+        for idx, (cv8, needle_code, exp_track) in enumerate(cv_vecs):
+            if idx > 0:
+                await FallingEdge(dut.clk)
+                adapter.adc.set_codes([*cv8, needle_code])
+            # Cold start: 40 gclk ticks; mid-run (with 1-LSB hysteresis settle): 84 gclk ticks
+            await _advance(40 if idx == 0 else 84)
+            pad = (4 - (tick % 4)) % 4
+            if pad:
+                await _advance(pad)
+            for _ in range(3):
+                await Timer(500, unit="ns")
+                exp = [eval_ishikai_track((t_val - 1) & 0xFFFFFFFF, exp_track, True, cv8)]
+                _assert_active_dacs(dut, adapter, variant, exp, f"8b vec{idx} t={t_val - 1}")
+                await _advance(4)
+
+        # Live ena=0 standby clamp + restart cleanly into Frame 0
+        await adapter.set_ena(0)
+        await Timer(25, unit="us")
+        _assert_clamped_zero(dut, adapter, variant, "live ena=0")
+
+        await adapter.set_ena(1)
+        await adapter.wait_core_ticks(1)
+        await Timer(500, unit="ns")
+        _assert_active_dacs(dut, adapter, variant, [0], "ena-restart frame 0")
+
+        # Mid-stream rst_n=0 clamps all 5 ADCs + 1 DAC cleanly
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, 2 * variant.tick_div)
+        await Timer(500, unit="ns")
+        _assert_clamped_zero(dut, adapter, variant, "mid-stream rst_n=0")
+
+        await adapter.release_reset(enable=True)
+        await adapter.wait_core_ticks(1)
+        await Timer(500, unit="ns")
+        _assert_active_dacs(dut, adapter, variant, [0], "rst_n-restart frame 0")
+    finally:
+        adapter.adc.stop()
 
 
 @cocotb.test()
 async def cocotb_end_to_end_mixed_signal(dut):
-    """Bit-exact mixed-signal sweep: 4x4b ADC, boundary CVs, mid-frame mux toggles, `ena` & `rst_n` recovery."""
+    """Bit-exact mixed-signal sweep: ADC CV sweeps, boundary CVs, mux/needle, `ena` & `rst_n` recovery."""
     variant = current_variant()
-    if variant.name == "ishikai" and is_sdf_mode():
-        await _run_ishikai_sdf_short_window(dut, variant)
+    if variant.name == "ishikai":
+        if is_sdf_mode():
+            await _run_ishikai_sdf_short_window(dut, variant)
+        else:
+            await _run_ishikai_mixed_signal_8b(dut, variant)
         return
 
     dac0_sel, dac1_sel = 2, 1  # untitleddroid on DAC0, fractaltrees on DAC1 (TT)
     adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel, side=0, adc_mode=0b01)
+    await adapter.init_in_reset(dac0_sel=dac0_sel, dac1_sel=dac1_sel)
 
     def _expected_dacs(samples_24: list[int], cur_sels: tuple[int, int]) -> list[int]:
-        if variant.name == "tt":
-            return [samples_24[cur_sels[0]], samples_24[cur_sels[1]]]
-        return side_dacs(samples_24, 0)
+        return [samples_24[cur_sels[0]], samples_24[cur_sels[1]]]
 
     def _check_frame(
         label: str,
@@ -206,16 +294,12 @@ async def cocotb_end_to_end_mixed_signal(dut):
         cur_sels: tuple[int, int],
     ) -> None:
         exp_dacs = _expected_dacs(exp_24, cur_sels)
-        if variant.name == "tt":
-            assert uo_mid == exp_dacs[0], (
-                f"{label} uo_out raw 8-bit PCM mismatch: got 0x{uo_mid:02x}, exp 0x{exp_dacs[0]:02x}"
-            )
-            assert ua_mid == [(c >> 7) & 1 for c in exp_dacs]
-        else:
-            assert int(dut.vdd_bb_hi_s.value) == 1
-            assert int(dut.vss_lo_s.value) == 0
+        assert uo_mid == exp_dacs[0], (
+            f"{label} uo_out raw 8-bit PCM mismatch: got 0x{uo_mid:02x}, exp 0x{exp_dacs[0]:02x}"
+        )
+        assert ua_mid == [(c >> 7) & 1 for c in exp_dacs]
         assert dac_mid == exp_dacs, (
-            f"[{variant.name}] {label} DAC 8-bit mismatch: got {dac_mid}, exp {exp_dacs}"
+            f"[tt] {label} DAC 8-bit mismatch: got {dac_mid}, exp {exp_dacs}"
         )
 
     async def _run_frame(
@@ -227,7 +311,7 @@ async def cocotb_end_to_end_mixed_signal(dut):
         for cyc in range(SAMPLE_TICKS):
             if cyc == 0 and (mid_cv is not None or ui_val is not None):
                 await FallingEdge(dut.clk)
-                if ui_val is not None and variant.name == "tt":
+                if ui_val is not None:
                     dut.ui_in.value = ui_val
                 if mid_cv is not None:
                     adapter.adc.set_codes(mid_cv)
@@ -235,16 +319,13 @@ async def cocotb_end_to_end_mixed_signal(dut):
             if cyc == SAMPLE_TICKS // 2:
                 await Timer(500, unit="ns")
                 _assert_outputs_resolvable(dut, variant)
-                if variant.name == "tt":
-                    assert int(dut.uio_oe.value) == 0x00
-                    assert int(dut.uio_out.value) == 0x00
-                    uo_mid = int(dut.uo_out.value)
-                    ua_mid = adapter.read_ua_msbs()
+                assert int(dut.uio_oe.value) == 0x00
+                assert int(dut.uio_out.value) == 0x00
+                uo_mid = int(dut.uo_out.value)
+                ua_mid = adapter.read_ua_msbs()
                 dac_mid = adapter.dac.codes()
         return uo_mid, dac_mid, ua_mid
 
-    # Cycle TT `(dac0_sel, dac1_sel)` across all 5 tracks (incl. Track 1 FractalTrees & Track 3
-    # ATuneToShare) during both boundary CV windows `(0, 0, 0, 0)` and `(15, 15, 15, 15)`.
     tt_frame_sels: dict[int, tuple[int, int]] = {
         4: (0, 4),
         9: (0, 1),
@@ -262,11 +343,6 @@ async def cocotb_end_to_end_mixed_signal(dut):
     try:
         await adapter.release_reset(enable=True)
 
-        # Frame 0: reset pcm = 0; Sweep 1 latches [5,1,3,0] on tick 16.
-        # Frames 1..4: t=0..3 with init (10,2,10,0); Frame 4 toggles CV -> [0,0,0,0] (all-zero guard).
-        # Frames 5..8: t=4..7 with (5,1,3,0); Frame 8 toggles CV -> [15,15,15,15] (max nibbles).
-        # Frames 9..12: t=8..11 with (0,0,0,0) across all 5 TT tracks / ISHI-KAI Side A.
-        # Frames 13..16: t=12..15 with (15,15,15,15) across all 5 TT tracks / ISHI-KAI Side A.
         for frame_idx in range(17):
             mid_cv: list[int] | None = None
             ui_val: int | None = None
@@ -297,62 +373,37 @@ async def cocotb_end_to_end_mixed_signal(dut):
                 f"Frame {frame_idx}", exp_24, uo_mid, dac_mid, ua_mid, (dac0_sel, dac1_sel)
             )
 
-        # Live ena=0 -> 1 standby clamp & variant-specific recovery/restart.
-        await adapter.wait_core_ticks(1)  # settle into Frame 17 (t=16)
+        await adapter.wait_core_ticks(1)
         await Timer(500, unit="ns")
         _assert_outputs_resolvable(dut, variant)
         active_codes = adapter.dac.codes()
-        active_uo = int(dut.uo_out.value) if variant.name == "tt" else None
+        active_uo = int(dut.uo_out.value)
         assert any(c > 0 for c in active_codes), f"Expected non-zero DAC codes: {active_codes}"
 
         await adapter.set_ena(0)
-        if variant.name == "tt":
-            await Timer(500, unit="ns")
-        else:
-            await Timer(25, unit="us")
+        await Timer(500, unit="ns")
         _assert_clamped_zero(dut, adapter, variant, "live ena=0")
 
-        if variant.name == "tt":
-            # TT ena=0 only clamps outputs combinationally; restoring ena=1 recovers in-flight
-            # Frame 17 and continues stepping Frames 18..19 bit-exact with zero X-latching.
-            dut.ena.value = 1
-            await Timer(500, unit="ns")
-            _assert_outputs_resolvable(dut, variant)
-            assert int(dut.uo_out.value) == active_uo
-            assert adapter.dac.codes() == active_codes, (
-                f"ena=1 recovery DAC codes mismatch: got {adapter.dac.codes()}, exp {active_codes}"
+        dut.ena.value = 1
+        await Timer(500, unit="ns")
+        _assert_outputs_resolvable(dut, variant)
+        assert int(dut.uo_out.value) == active_uo
+        assert adapter.dac.codes() == active_codes, (
+            f"ena=1 recovery DAC codes mismatch: got {adapter.dac.codes()}, exp {active_codes}"
+        )
+        assert adapter.read_ua_msbs() == [(c >> 7) & 1 for c in active_codes]
+        await adapter.wait_core_ticks(SAMPLE_TICKS - 1)
+        for resume_t in (17, 18):
+            uo_mid, dac_mid, ua_mid = await _run_frame()
+            _check_frame(
+                f"ena-resume t={resume_t}",
+                eval_tracks_24(resume_t, 15, 15, 15, 15),
+                uo_mid,
+                dac_mid,
+                ua_mid,
+                (dac0_sel, dac1_sel),
             )
-            assert adapter.read_ua_msbs() == [(c >> 7) & 1 for c in active_codes]
-            await adapter.wait_core_ticks(SAMPLE_TICKS - 1)
-            for resume_t in (17, 18):
-                uo_mid, dac_mid, ua_mid = await _run_frame()
-                _check_frame(
-                    f"ena-resume t={resume_t}",
-                    eval_tracks_24(resume_t, 15, 15, 15, 15),
-                    uo_mid,
-                    dac_mid,
-                    ua_mid,
-                    (dac0_sel, dac1_sel),
-                )
-        else:
-            # ISHI-KAI ena=0 fires 1 flush gclk pulse to synchronously reset the core to Frame 0.
-            adapter.adc.set_codes([5, 1, 3, 0])
-            await adapter.set_ena(1)
-            for restart_idx in range(4):
-                uo_mid, dac_mid, ua_mid = await _run_frame()
-                exp_24 = (
-                    [0] * 24 if restart_idx == 0 else eval_tracks_24(restart_idx - 1, *INIT_PARAMS)
-                )
-                _check_frame(
-                    f"ena-restart frame {restart_idx}",
-                    exp_24,
-                    uo_mid,
-                    dac_mid,
-                    ua_mid,
-                    (dac0_sel, dac1_sel),
-                )
 
-        # Mid-stream rst_n=0 clamps all ladders and restarts cleanly at Frame 0 / t=0.
         adapter.adc.set_codes([5, 1, 3, 0])
         await FallingEdge(dut.clk)
         dut.rst_n.value = 0

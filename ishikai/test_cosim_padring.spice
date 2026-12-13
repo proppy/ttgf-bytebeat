@@ -1,0 +1,37 @@
+* GF180MCU 5.0V Padring Eurorack ESD Clamp, Schmitt Hysteresis & Pull-Down Verification
+* Physically simulates transistor-level gf180mcu_fd_io__in_s pads under bipolar Eurorack
+* -5.0 V .. +8.0 V LFO/clock overdrive through 10k PCB protection (XPAD_BPM) and floating
+* pull-down defaults on XPAD_ADC_EN / XPAD_NEEDLE_EN (PD=vdd_core) without 320 kHz ADC switching.
+.temp 27
+.option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
+
+.include env.spice
+
+VSUP vdd_pcb 0 5.0
+VGND vss_pcb 0 0.0
+R_BOND_VDD vdd_pcb vdd_core 0.15
+R_BOND_VSS vss_pcb vss_core 0.15
+C_ONCHIP_DECAP vdd_core vss_core 100p
+V_IO_VDD vdd_io 0 5.0
+V_IO_VSS vss_io 0 0.0
+
+* Bipolar Eurorack LFO/Clock (-5.0 V to +8.0 V slow triangle) -> 10k PCB protection -> Schmitt pad
+V_BPM_JACK jack_bpm 0 PWL(0 -5.0  350u 8.0  700u -5.0  1150u 8.0  1600u -5.0  1950u -5.0)
+R_BPM_PROT jack_bpm pad_bpm 10k
+XPAD_BPM vdd_io vss_io pad_bpm vss_io vss_io vdd_core vss_core bpm_core gf180mcu_fd_io__in_s
+
+* Floating input pads with internal pull-down enabled (PD=vdd_core, matching VDD_BB-domain ties)
+R_FLOAT_ADC pad_adc_en 0 100Meg
+XPAD_ADC_EN vdd_io vss_io pad_adc_en vdd_core vss_io vdd_core vss_core adc_en_core gf180mcu_fd_io__in_s
+
+R_FLOAT_NEEDLE pad_needle_en 0 100Meg
+XPAD_NEEDLE_EN vdd_io vss_io pad_needle_en vdd_core vss_io vdd_core vss_core needle_en_core gf180mcu_fd_io__in_s
+
+.save v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(adc_en_core) v(needle_en_core)
+
+.control
+tran 2u 1950u
+wrdata test_cosim_padring.dat v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(adc_en_core) v(needle_en_core)
+quit
+.endc
+.end

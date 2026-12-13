@@ -13,8 +13,10 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 from bytebeat.formulas import (
     GRAIN_SEL_DEFAULT,
     advance_grain,
+    eval_ishikai_track,
     eval_tracks_24,
-    eval_tracks_24_defaults,
+    resolve_track,
+    update_base_track,
 )
 from stuff.analog_model import R2RAdcModel, R2RDacModel
 from stuff.runner import (
@@ -25,8 +27,6 @@ from stuff.runner import (
     is_gates_mode,
     is_sdf_mode,
     pack_tt_ui,
-    side_dacs,
-    unpack_pcm_bus,
 )
 
 
@@ -49,12 +49,15 @@ class TopDutAdapter:
         self.dut = dut
         self.variant = variant
         self.vdd = variant.vdd if vdd is None else vdd
-        self.adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=self.vdd)
-        self.adc8 = (
-            R2RAdcModel(dut, drive_handle=dut.ua_in_8b, expected_channels=4, vdd=self.vdd, bits=8)
-            if variant.name == "ishikai"
-            else None
-        )
+        if variant.name == "tt":
+            self.adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=self.vdd)
+            self.adc8 = None
+        else:
+            # 19-pad ISHI-KAI: 5x 8-bit ramp ADCs (ch 0..3 = ua[0..3] CV, ch 4 = ua[5] 1V/Oct needle)
+            self.adc = R2RAdcModel(
+                dut, drive_handle=dut.ua_in, expected_channels=5, vdd=self.vdd, bits=8
+            )
+            self.adc8 = self.adc
         self.dac = R2RDacModel(dut, expected_channels=variant.n_dacs, vdd=self.vdd)
         self.core_clk = core_clock_signal(dut, variant)
         self.is_gates = is_gates_mode()
@@ -65,8 +68,8 @@ class TopDutAdapter:
         *,
         dac0_sel: int = 0,
         dac1_sel: int = 1,
-        side: int = 0,
-        adc_mode: int = 0,
+        adc_en: bool = False,
+        needle_en: bool = False,
         ena_during_reset: bool | None = None,
     ) -> None:
         """Start the DUT clock and hold `rst_n = 0` for 4 input-clock cycles."""
@@ -80,14 +83,15 @@ class TopDutAdapter:
             self.dut.uio_in.value = 0
         else:
             self.dut.ena.value = 0 if ena_during_reset is None else int(ena_during_reset)
+            self.dut.adc_en.value = 1 if adc_en else 0
+            self.dut.needle_en.value = 1 if needle_en else 0
+            self.dut.track_up.value = 0
+            self.dut.track_down.value = 0
             self.dut.step_in.value = 0
             self.dut.step_mode.value = 0
             self.dut.t_reset.value = 0
             self.dut.grain_up.value = 0
             self.dut.grain_down.value = 0
-            self.dut.side.value = side & 0x3
-            self.dut.adc_mode.value = adc_mode & 0x3
-            self.dut.ua_in_8b.value = 0
         await ClockCycles(self.dut.clk, 4)
 
     async def release_reset(self, *, enable: bool = True) -> None:
@@ -120,21 +124,58 @@ class TopDutAdapter:
         """Advance `num_frames` 8 kHz audio frames (`4 * num_frames` core ticks)."""
         await self.wait_core_ticks(num_frames * SAMPLE_TICKS)
 
+    async def select_ishikai_track_at_t0(self, target_track: int) -> None:
+        """Step `base_track` to `target_track` (`0..23`) while holding `t_reset=1`, then align to `t=0`.
+
+        Must be called immediately after `release_reset(enable=True)` (at `tick_phase == 0`).
+        Returns at `tick_phase == 0` with `pcm == eval(t=0, target_track)` and `t == 1`, matching
+        the exact post-Frame-0 alignment of `wait_core_ticks(SAMPLE_TICKS)`.
+        """
+        assert self.variant.name == "ishikai"
+        target = target_track % 24
+        if target == 0:
+            await self.wait_core_ticks(SAMPLE_TICKS)
+            return
+
+        ticks = 0
+        await FallingEdge(self.dut.clk)
+        self.dut.t_reset.value = 1
+        # Arm SUPPRESS_RESET_EDGE=1 synchronizer (`sync_arm_cnt == 3`) while t_reset holds t=0
+        await self.wait_core_ticks(3)
+        ticks += 3
+
+        use_down = target > 12
+        steps = (24 - target) if use_down else target
+        sig = self.dut.track_down if use_down else self.dut.track_up
+        for _ in range(steps):
+            await FallingEdge(self.dut.clk)
+            sig.value = 1
+            await self.wait_core_ticks(1)
+            ticks += 1
+            await FallingEdge(self.dut.clk)
+            sig.value = 0
+            await self.wait_core_ticks(1)
+            ticks += 1
+
+        # Wait >= 2 ticks for 2-FF track_up/down CDC, then pad to `ticks % 4 == 2` before releasing t_reset
+        await self.wait_core_ticks(2)
+        ticks += 2
+        pad = (2 - (ticks % 4)) % 4
+        if pad:
+            await self.wait_core_ticks(pad)
+            ticks += pad
+
+        # Release t_reset at `tick_phase == 2`: 2 ticks later `t_rst_sync` drops to 0 at `tick_phase == 0`,
+        # then 4 ticks (`SAMPLE_TICKS`) latch `pcm = eval(t=0, target)` and advance `t` to `1`.
+        await FallingEdge(self.dut.clk)
+        self.dut.t_reset.value = 0
+        await self.wait_core_ticks(2 + SAMPLE_TICKS)
+
     def read_ua_msbs(self) -> list[int]:
         """Read DAC MSB bits directly from `dut.ua[4..]` (TT only; ISHI-KAI exposes `u_r2r`)."""
         if self.variant.name == "tt":
             return [int(self.dut.ua.value[4]), int(self.dut.ua.value[5])]
         return [(c >> 7) & 1 for c in self.dac.codes()]
-
-    def has_pcm_bus(self) -> bool:
-        """True on ISHI-KAI RTL (fails loudly if `pcm_bus` is missing); False in GL or TT."""
-        if self.variant.name != "ishikai" or self.is_gates:
-            return False
-        assert hasattr(self.dut.u_dut, "pcm_bus"), (
-            "[ishikai] Expected dut.u_dut.pcm_bus to be exposed in RTL "
-            "(check stuff/verilator.vlt public_flat_rd)"
-        )
-        return True
 
 
 class TransportHarness:
@@ -147,16 +188,16 @@ class TransportHarness:
         *,
         dac0_sel: int = 0,
         dac1_sel: int = 1,
-        side: int = 0,
-        adc_mode: int = 0,
+        adc_en: bool = False,
+        needle_en: bool = False,
         enable: bool = True,
     ) -> None:
         self.dut = dut
         self.variant = variant
         self.dac0_sel = dac0_sel
         self.dac1_sel = dac1_sel
-        self._init_side = side & 0x3
-        self._init_adc_mode = adc_mode & 0x3
+        self._init_adc_en = bool(adc_en)
+        self._init_needle_en = bool(needle_en)
         self._enable = enable
         self.adapter = TopDutAdapter(dut, variant)
         self.adc = self.adapter.adc
@@ -167,10 +208,14 @@ class TransportHarness:
         self.grain_base = 0
         self.grain_off = 0
         self.grain_sel = GRAIN_SEL_DEFAULT
+        self.base_track = 0
         self._active_params = INIT_PARAMS
         self._in_flight_params = INIT_PARAMS
         self._sweep_params = INIT_PARAMS
+        self._params_8b: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._needle_8b: int = 0
         self._held_pcm = [0] * 24
+        self._held_ishikai_pcm = 0
         self._step_ff0 = False
         self._step_ff1 = False
         self._step_prev = False
@@ -184,12 +229,19 @@ class TransportHarness:
         self._grain_down_ff0 = False
         self._grain_down_ff1 = False
         self._grain_down_prev = False
-        self._side_ff0 = 0
-        self._side_ff1 = 0
+        self._track_up_ff0 = False
+        self._track_up_ff1 = False
+        self._track_up_prev = False
+        self._track_down_ff0 = False
+        self._track_down_ff1 = False
+        self._track_down_prev = False
+        self._adc_en_val = self._init_adc_en
+        self._adc_en_ff0 = False
+        self._adc_en_ff1 = False
+        self._needle_en_val = self._init_needle_en
+        self._needle_en_ff0 = False
+        self._needle_en_ff1 = False
         self._sync_arm_cnt = 0
-        self._adc_mode_val = self._init_adc_mode
-        self._adc_mode_ff0 = 0
-        self._adc_mode_ff1 = 0
         self.seen_grains: set[int] = set()
 
     def reset_golden_state(self) -> None:
@@ -198,53 +250,71 @@ class TransportHarness:
         self.grain_base = 0
         self.grain_off = 0
         self.grain_sel = GRAIN_SEL_DEFAULT
+        self.base_track = 0
         self._active_params = INIT_PARAMS
         self._in_flight_params = INIT_PARAMS
         self._sweep_params = INIT_PARAMS
         self._held_pcm = [0] * 24
+        self._held_ishikai_pcm = 0
         self._step_ff0 = self._step_ff1 = self._step_prev = False
         self._mode_ff0 = self._mode_ff1 = False
         self._trst_ff0 = self._trst_ff1 = False
         self._grain_up_ff0 = self._grain_up_ff1 = self._grain_up_prev = False
         self._grain_down_ff0 = self._grain_down_ff1 = self._grain_down_prev = False
-        self._side_ff0 = self._side_ff1 = 0
+        self._track_up_ff0 = self._track_up_ff1 = self._track_up_prev = False
+        self._track_down_ff0 = self._track_down_ff1 = self._track_down_prev = False
+        self._adc_en_ff0 = self._adc_en_ff1 = False
+        self._needle_en_ff0 = self._needle_en_ff1 = False
         self._sync_arm_cnt = 0
-        self._adc_mode_ff0 = self._adc_mode_ff1 = 0
         self.seen_grains.clear()
 
     async def __aenter__(self) -> TransportHarness:
         await self.adapter.init_in_reset(
             dac0_sel=self.dac0_sel,
             dac1_sel=self.dac1_sel,
-            side=self._init_side,
-            adc_mode=self._init_adc_mode,
+            adc_en=self._init_adc_en,
+            needle_en=self._init_needle_en,
         )
-        self.adc.set_codes(list(INIT_PARAMS))
-        if self.adc8 is not None:
-            self.adc8.set_codes([0, 0, 0, 0])
+        if self.variant.name == "tt":
+            self.adc.set_codes(list(INIT_PARAMS))
+        else:
+            self.adc.set_codes([*self._params_8b, self._needle_8b])
         if self._enable:
             self.adc.start()
-            if self.adc8 is not None:
-                self.adc8.start()
         await self.adapter.release_reset(enable=self._enable)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         self.adc.stop()
-        if self.adc8 is not None:
-            self.adc8.stop()
 
     def set_knobs(self, params: tuple[int, int, int, int]) -> None:
         self._sweep_params = params
-        self.adc.set_codes(list(params))
+        if self.variant.name == "tt":
+            self.adc.set_codes(list(params))
+        else:
+            self.set_knobs_8b(tuple((p & 0xF) << 4 for p in params))  # type: ignore[arg-type]
 
-    def set_knobs_8b(self, params_8b: tuple[int, int, int, int]) -> None:
-        assert self.adc8 is not None
-        self.adc8.set_codes(list(params_8b))
+    def set_knobs_8b(self, params_8b: tuple[int, int, int, int], needle: int | None = None) -> None:
+        assert self.variant.name == "ishikai"
+        self._params_8b = tuple(x & 0xFF for x in params_8b)  # type: ignore[assignment]
+        if needle is not None:
+            self._needle_8b = needle & 0xFF
+        self.adc.set_codes([*self._params_8b, self._needle_8b])
 
-    def set_adc_mode(self, mode: int) -> None:
-        self._adc_mode_val = mode & 0x3
-        self.dut.adc_mode.value = self._adc_mode_val
+    def set_needle(self, needle_8b: int) -> None:
+        assert self.variant.name == "ishikai"
+        self._needle_8b = needle_8b & 0xFF
+        self.adc.set_codes([*self._params_8b, self._needle_8b])
+
+    def set_adc_en(self, enabled: bool) -> None:
+        assert self.variant.name == "ishikai"
+        self._adc_en_val = bool(enabled)
+        self.dut.adc_en.value = 1 if self._adc_en_val else 0
+
+    def set_needle_en(self, enabled: bool) -> None:
+        assert self.variant.name == "ishikai"
+        self._needle_en_val = bool(enabled)
+        self.dut.needle_en.value = 1 if self._needle_en_val else 0
 
     async def run_ticks(
         self,
@@ -259,9 +329,10 @@ class TransportHarness:
         t_reset: bool = False,
         grain_up: bool = False,
         grain_down: bool = False,
-        side: int = 0,
+        track_up: bool = False,
+        track_down: bool = False,
     ) -> None:
-        """Advance `count` 32.000 kHz core ticks checking DACs (+ `uo_out` / RTL `pcm_bus`) bit-exact."""
+        """Advance `count` 32.000 kHz core ticks checking DACs (+ TT `uo_out`) bit-exact."""
         step_val = step_in or short_step or hold_step
         trst_val = t_reset or short_rst or hold_rst
         sample_ns = 500
@@ -278,7 +349,8 @@ class TransportHarness:
                 self.dut.t_reset.value = 1 if trst_val else 0
                 self.dut.grain_up.value = 1 if grain_up else 0
                 self.dut.grain_down.value = 1 if grain_down else 0
-                self.dut.side.value = side & 0x3
+                self.dut.track_up.value = 1 if track_up else 0
+                self.dut.track_down.value = 1 if track_down else 0
 
             await Timer(sample_ns, unit="ns")
 
@@ -295,15 +367,9 @@ class TransportHarness:
                     f"got 0x{got_uo:02x}, expected 0x{exp_dacs[0]:02x}"
                 )
             else:
-                if self.adapter.has_pcm_bus():
-                    got_pcm = unpack_pcm_bus(int(self.dut.u_dut.pcm_bus.value))
-                    assert got_pcm == self._held_pcm, (
-                        f"[ishikai] PCM mismatch at tick={self.tick} t=0x{self.t:08x}: "
-                        f"got {got_pcm}, expected {self._held_pcm}"
-                    )
-                exp_dacs = side_dacs(self._held_pcm, self._side_ff1)
+                exp_dacs = [self._held_ishikai_pcm]
                 assert got_dacs == exp_dacs, (
-                    f"[ishikai] 8-DAC mismatch (side_sync={self._side_ff1}) "
+                    f"[ishikai] DAC mismatch (base_track={self.base_track}) "
                     f"at tick={self.tick} t=0x{self.t:08x}: got {got_dacs}, expected {exp_dacs}"
                 )
 
@@ -316,19 +382,33 @@ class TransportHarness:
             step_mode_now = self._mode_ff1
             t_rst_now = self._trst_ff1
 
-            if (self.tick % 16) == 0:
+            if self.variant.name == "tt" and (self.tick % 16) == 0:
                 if self.tick > 0:
                     self._active_params = self._in_flight_params
                 self._in_flight_params = self._sweep_params
 
             sample_tick = (self.tick % 4) == 3
-            if sample_tick:
-                if self.variant.name == "ishikai" and self._adc_mode_ff1 == 0b00:
-                    self._held_pcm = eval_tracks_24_defaults(self.t)
-                else:
-                    self._held_pcm = eval_tracks_24(self.t, *self._active_params)
 
             if self.variant.name == "ishikai":
+                track_up_rising = self._track_up_ff1 and not self._track_up_prev and sync_armed
+                track_down_rising = (
+                    self._track_down_ff1 and not self._track_down_prev and sync_armed
+                )
+                track_both_high = self._track_up_ff1 and self._track_down_ff1
+                self.base_track = update_base_track(
+                    self.base_track,
+                    track_up_rising=track_up_rising,
+                    track_down_rising=track_down_rising,
+                    track_both_high=track_both_high,
+                )
+                if sample_tick:
+                    active_track = resolve_track(
+                        self.base_track, self._needle_8b, self._needle_en_ff1
+                    )
+                    self._held_ishikai_pcm = eval_ishikai_track(
+                        self.t, active_track, self._adc_en_ff1, self._params_8b
+                    )
+
                 grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev and sync_armed
                 grain_down_rising = (
                     self._grain_down_ff1 and not self._grain_down_prev and sync_armed
@@ -347,14 +427,17 @@ class TransportHarness:
                     grain_both_high=grain_both_high,
                 )
                 self.t = (self.grain_base + self.grain_off) & 0xFFFFFFFF
-            elif t_rst_now:
-                self.t = 0
-            elif step_mode_now:
-                grain = ((self.t >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
-                osc = ((self.t & 0xFF) + (1 if sample_tick else 0)) & 0xFF
-                self.t = (grain << 8) | osc
             else:
-                self.t = (self.t + (1 if sample_tick else 0)) & 0xFFFFFFFF
+                if sample_tick:
+                    self._held_pcm = eval_tracks_24(self.t, *self._active_params)
+                if t_rst_now:
+                    self.t = 0
+                elif step_mode_now:
+                    grain = ((self.t >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
+                    osc = ((self.t & 0xFF) + (1 if sample_tick else 0)) & 0xFF
+                    self.t = (grain << 8) | osc
+                else:
+                    self.t = (self.t + (1 if sample_tick else 0)) & 0xFFFFFFFF
 
             self._step_prev = self._step_ff1
             self._step_ff1 = self._step_ff0
@@ -369,19 +452,25 @@ class TransportHarness:
             self._grain_down_prev = self._grain_down_ff1
             self._grain_down_ff1 = self._grain_down_ff0
             self._grain_down_ff0 = grain_down
-            self._side_ff1 = self._side_ff0
-            self._side_ff0 = side & 0x3
+            self._track_up_prev = self._track_up_ff1
+            self._track_up_ff1 = self._track_up_ff0
+            self._track_up_ff0 = track_up
+            self._track_down_prev = self._track_down_ff1
+            self._track_down_ff1 = self._track_down_ff0
+            self._track_down_ff0 = track_down
+            self._adc_en_ff1 = self._adc_en_ff0
+            self._adc_en_ff0 = self._adc_en_val
+            self._needle_en_ff1 = self._needle_en_ff0
+            self._needle_en_ff0 = self._needle_en_val
             if self._sync_arm_cnt < 3:
                 self._sync_arm_cnt += 1
-            self._adc_mode_ff1 = self._adc_mode_ff0
-            self._adc_mode_ff0 = self._adc_mode_val
             self.tick += 1
 
             await FallingEdge(self.dut.clk)
 
 
 async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | None]:
-    """Capture all `variant.n_tracks` held PCM samples in one 4-tick 8 kHz frame (RTL & GL-safe)."""
+    """Capture held PCM sample(s) in one 4-tick 8 kHz frame (5 TT tracks or 1 active ISHI-KAI track)."""
     dut = adapter.dut
     variant = adapter.variant
     core_clk = adapter.core_clk
@@ -410,33 +499,12 @@ async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | No
         await RisingEdge(core_clk)
         return tracks, uo_byte
 
-    # ISHI-KAI: pipeline `side` 2 ticks ahead across phases 0..3 so a single 4-tick frame observes
-    # Side A (0), Side B (1), Bonus (2), and DMM (3) through the 2-FF `input_sync`.
-    await FallingEdge(dut.clk)
-    dut.side.value = 2
+    # ISHI-KAI 19-pad: single audio DAC (`ua[4]`) outputs the active selected track.
     await Timer(500, unit="ns")
-    side_a = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 3
-    await Timer(500, unit="ns")
-    side_b = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 0
-    await Timer(500, unit="ns")
-    bonus = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 1
-    await Timer(500, unit="ns")
-    dmm = adapter.dac.codes()
-    assert dmm == [bonus[7]] * 8, f"Side::DMM expected {[bonus[7]] * 8}, got {dmm}"
-    await RisingEdge(core_clk)
-    return side_a + side_b + bonus, None
+    sample = adapter.dac.codes()[0]
+    for _ in range(SAMPLE_TICKS):
+        await RisingEdge(core_clk)
+    return [sample], None
 
 
 async def capture_wav_tracks(
@@ -445,34 +513,42 @@ async def capture_wav_tracks(
     params: tuple[int, int, int, int] = INIT_PARAMS,
     *,
     cv_events: dict[int, tuple[int, int, int, int]] | None = None,
+    ishikai_track: int = 2,
+    ishikai_params_8b: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ishikai_cv_events_8b: dict[int, tuple[int, int, int, int]] | None = None,
 ) -> tuple[list[bytearray], bytearray]:
-    """Release reset from `init_in_reset()` state, skip Frame 0, and capture `num_samples` frames.
-
-    When `cv_events` is provided, updates the 4-bit ADC CV inputs on `FallingEdge(dut.clk)`
-    immediately before each listed `sample_idx` frame (aligned to 16-tick ADC sweep boundaries).
-    """
+    """Release reset from `init_in_reset()` state, skip Frame 0, and capture `num_samples` frames."""
     variant = adapter.variant
     dut = adapter.dut
-    adapter.adc.set_codes(list(params))
+    if variant.name == "tt":
+        adapter.adc.set_codes(list(params))
+        n_captured = variant.n_tracks
+    else:
+        adapter.adc.set_codes([*ishikai_params_8b, 0])
+        n_captured = 1
     adapter.adc.start()
 
-    captured = [bytearray() for _ in range(variant.n_tracks)]
+    captured = [bytearray() for _ in range(n_captured)]
     uo_frames = bytearray()
     try:
         await adapter.release_reset(enable=True)
-        # Skip Frame 0 (4 core ticks: tick 3 latches State.pcm = f(t=0)).
-        # For `ishikai`, prime 2-FF `side` sync on tick 3 so phase 0 of sample 0 sees side_sync=0
-        # with ff0=1 queued next.
-        for tick in range(SAMPLE_TICKS):
-            if variant.name == "ishikai":
-                await FallingEdge(dut.clk)
-                dut.side.value = 1 if tick == 3 else 0
-            await RisingEdge(adapter.core_clk)
+        if variant.name == "ishikai":
+            await adapter.select_ishikai_track_at_t0(ishikai_track)
+        else:
+            # Skip Frame 0 (4 core ticks: tick 3 latches State.pcm = f(t=0)).
+            await adapter.wait_core_ticks(SAMPLE_TICKS)
 
         for sample_idx in range(num_samples):
-            if cv_events and sample_idx in cv_events:
+            if variant.name == "tt" and cv_events and sample_idx in cv_events:
                 await FallingEdge(dut.clk)
                 adapter.adc.set_codes(list(cv_events[sample_idx]))
+            elif (
+                variant.name == "ishikai"
+                and ishikai_cv_events_8b
+                and sample_idx in ishikai_cv_events_8b
+            ):
+                await FallingEdge(dut.clk)
+                adapter.adc.set_codes([*ishikai_cv_events_8b[sample_idx], 0])
             frame, uo_byte = await capture_wav_frame(adapter)
             for idx, sample in enumerate(frame):
                 captured[idx].append(sample)
@@ -523,34 +599,12 @@ async def capture_wav_frame_ams(
         await RisingEdge(core_clk)
         return tracks, volts, uo_byte
 
-    await FallingEdge(dut.clk)
-    dut.side.value = 2
     await Timer(settle_ns, unit="ns")
-    side_a = adapter.dac.codes()
-    v_a = dac_ams.voltages()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 3
-    await Timer(settle_ns, unit="ns")
-    side_b = adapter.dac.codes()
-    v_b = dac_ams.voltages()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 0
-    await Timer(settle_ns, unit="ns")
-    bonus = adapter.dac.codes()
-    v_bonus = dac_ams.voltages()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 1
-    await Timer(settle_ns, unit="ns")
-    dmm = adapter.dac.codes()
-    assert dmm == [bonus[7]] * 8, f"Side::DMM expected {[bonus[7]] * 8}, got {dmm}"
-    await RisingEdge(core_clk)
-    return side_a + side_b + bonus, v_a + v_b + v_bonus, None
+    code = adapter.dac.codes()[0]
+    volt = dac_ams.voltages()[0]
+    for _ in range(SAMPLE_TICKS):
+        await RisingEdge(core_clk)
+    return [code], [volt], None
 
 
 async def capture_wav_tracks_ams(
@@ -562,6 +616,7 @@ async def capture_wav_tracks_ams(
     adc_trips: list[float],
     cv_events: dict[int, tuple[int, int, int, int]] | None = None,
     settle_ns: int = 10_000,
+    ishikai_track: int = 2,
 ) -> tuple[list[bytearray], list[list[float]], bytearray]:
     """Capture digital codes and live `MixedSignalAmsBridge` analog voltages across `num_samples`.
 
@@ -570,21 +625,24 @@ async def capture_wav_tracks_ams(
     """
     variant = adapter.variant
     dut = adapter.dut
-    captured = [bytearray() for _ in range(variant.n_tracks)]
-    voltages = [[] for _ in range(variant.n_tracks)]
+    n_captured = variant.n_tracks if variant.name == "tt" else 1
+    captured = [bytearray() for _ in range(n_captured)]
+    voltages: list[list[float]] = [[] for _ in range(n_captured)]
     uo_frames = bytearray()
 
     await adapter.release_reset(enable=True)
-    for tick in range(SAMPLE_TICKS):
-        if variant.name == "ishikai":
-            await FallingEdge(dut.clk)
-            dut.side.value = 1 if tick == 3 else 0
-        await RisingEdge(adapter.core_clk)
+    if variant.name == "ishikai":
+        await adapter.select_ishikai_track_at_t0(ishikai_track)
+    else:
+        await adapter.wait_core_ticks(SAMPLE_TICKS)
 
     for sample_idx in range(num_samples):
         if cv_events and sample_idx in cv_events:
             await FallingEdge(dut.clk)
-            adc_ams.set_codes(list(cv_events[sample_idx]), trips=adc_trips)
+            if variant.name == "tt":
+                adc_ams.set_codes(list(cv_events[sample_idx]), trips=adc_trips)
+            else:
+                adc_ams.set_codes([*cv_events[sample_idx], 0], trips=adc_trips)
         frame, volts, uo_byte = await capture_wav_frame_ams(adapter, dac_ams, settle_ns=settle_ns)
         for idx, (sample, v_val) in enumerate(zip(frame, volts, strict=True)):
             captured[idx].append(sample)

@@ -368,7 +368,13 @@ class DacAmsBridge:
         """Measure the 256-code BSIM3v3 + R-2R DC transfer curve in-process via `libngspice0`."""
         return self.measure_dc_luts()[0]
 
-    def build_blocks(self, tmp_dir: Path) -> list:
+    def build_blocks(
+        self,
+        tmp_dir: Path,
+        *,
+        sc_spice_override: Path | None = None,
+        opt_line: str = ".options klu method=gear",
+    ) -> list:
         """Prepare SPICE wrapper in `tmp_dir` and return per-channel `AnalogBlock` instances."""
         wrapper = dac.prepare_ams_spice(tmp_dir, self.r2r_spice, route_rc=self.route_rc)
         return [
@@ -386,6 +392,8 @@ class DacAmsBridge:
                 if self.route_rc and ch in self.route_rc
                 else dac.AMS_SUBCKT,
                 pdk_root=self._pdk_root,
+                sc_spice_override=sc_spice_override,
+                opt_line=opt_line,
             )
             for ch, (_, handle, _) in enumerate(self._insts)
         ]
@@ -566,7 +574,7 @@ class _AdcBlockHandle:
 
 
 class AdcAmsBridge:
-    """Live `libngspice0` BSIM3v3 + LVS/PEX 4-bit ramp ADC bridge via `cocotbext-ams`."""
+    """Live `libngspice0` BSIM3v3 + LVS/PEX 4-bit or 8-bit ramp ADC bridge via `cocotbext-ams`."""
 
     def __init__(
         self,
@@ -583,6 +591,8 @@ class AdcAmsBridge:
         edge_time_ns: float = 5.0,
         max_sync_interval_ns: float = 5_000.0,
         tran_step: str = "2u",
+        *,
+        bits: int = adc.BITS,
     ) -> None:
         self._dut = dut
         self._drive = drive_handle
@@ -597,6 +607,10 @@ class AdcAmsBridge:
         self._edge_time_ns = edge_time_ns
         self.max_sync_interval_ns = max_sync_interval_ns
         self._tran_step = tran_step
+        self.bits = bits
+        self._levels = 1 << bits
+        self._mask = self._levels - 1
+        self._ams_subckt = adc.AMS_SUBCKT_8B if bits == adc.BITS_8 else adc.AMS_SUBCKT
         self._vin: list[float] = [0.0] * len(insts)
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._bridge = None
@@ -619,6 +633,8 @@ class AdcAmsBridge:
         edge_time_ns: float = 5.0,
         max_sync_interval_ns: float = 5_000.0,
         tran_step: str = "2u",
+        *,
+        bits: int = adc.BITS,
     ) -> AdcAmsBridge | None:
         """Create an `AdcAmsBridge`, or return `None` when AMS prerequisites are absent."""
         pdk_root = _check_ams_prereqs(dut, "AdcAmsBridge")
@@ -628,27 +644,29 @@ class AdcAmsBridge:
         mode = os.environ.get("AMS_NGSPICE", "auto").strip().lower()
         require = mode in ("1", "true", "yes", "on", "require")
 
+        env_var = "ADC_R2R_8B_SPICE" if bits == adc.BITS_8 else "ADC_R2R_SPICE"
+        cell_name = adc.CELL_NAME_8B if bits == adc.BITS_8 else adc.CELL_NAME
         explicit_spice = _resolve_candidate_path(r2r_spice) if r2r_spice is not None else None
-        if explicit_spice is None and (env_adc := os.environ.get("ADC_R2R_SPICE", "").strip()):
+        if explicit_spice is None and (env_adc := os.environ.get(env_var, "").strip()):
             explicit_spice = _resolve_candidate_path(env_adc)
-        spice_path = adc.find_spice(explicit_spice)
-        if spice_path is None and r2r_spice is None and not os.environ.get("ADC_R2R_SPICE"):
+        spice_path = adc.find_spice(explicit_spice, bits=bits)
+        if spice_path is None and r2r_spice is None and not os.environ.get(env_var):
             if analog.kf is not None:
-                spice_text, cell, pins = adc.build_adc(require_pdk=True)
+                spice_text, cell, pins = adc.build_adc(bits=bits, require_pdk=True)
                 _, _, _, spice_path = analog.emit_macro(
                     None, cell, pins, REPO_ROOT / "gen/adc", spice_text=spice_text
                 )
                 dut._log.info("Generated self-contained ADC SPICE netlist -> %s", spice_path)
         if spice_path is None:
-            msg = f"{adc.CELL_NAME}.spice not found (set ADC_R2R_SPICE or run uv run python -m adc)"
+            msg = f"{cell_name}.spice not found (set {env_var} or run uv run python -m adc)"
             if require:
                 raise RuntimeError(f"AMS_NGSPICE={mode} requested, but {msg}")
             dut._log.info("Skipping AdcAmsBridge: %s", msg)
             return None
 
-        insts = find_adc_handles(dut, width=adc.BITS)
+        insts = find_adc_handles(dut, width=bits)
         assert len(insts) == expected_channels, (
-            f"Expected {expected_channels} {adc.CELL_NAME} instances, "
+            f"Expected {expected_channels} {cell_name} instances, "
             f"found {len(insts)}: {[p for p, _, _ in insts]}"
         )
 
@@ -656,7 +674,7 @@ class AdcAmsBridge:
             found_spef = _resolve_spef_path(spef_path, auto_spef=auto_spef)
             if found_spef is not None:
                 spef_res = adc.check_adc_parasitics(
-                    found_spef, channels=len(insts), in_nets=in_nets
+                    found_spef, channels=len(insts), bits=bits, in_nets=in_nets
                 )
                 assert spef_res.ok, "; ".join(spef_res.violations)
                 route_rc = spef_res.channels
@@ -681,6 +699,7 @@ class AdcAmsBridge:
             edge_time_ns=edge_time_ns,
             max_sync_interval_ns=max_sync_interval_ns,
             tran_step=tran_step,
+            bits=bits,
         )
 
     @property
@@ -688,12 +707,11 @@ class AdcAmsBridge:
         return len(self._insts)
 
     def ladder_codes(self) -> list[int]:
-        """Return inverted ramp codes `~step[3:0]` driving each internal ladder (0 during off)."""
-        mask = (1 << adc.BITS) - 1
-        return [((~int(pins["step"].value)) & mask) for _, _, pins in self._insts]
+        """Return inverted ramp codes `~step[B-1:0]` driving each internal ladder (0 during off)."""
+        return [((~int(pins["step"].value)) & self._mask) for _, _, pins in self._insts]
 
     def measure_trip_points(self, channel: int | None = None) -> list[float]:
-        """Measure the 15 BSIM3v3 + R-2R (+ SPEF RC) DC comparator trip voltages via `libngspice0`."""
+        """Measure BSIM3v3 + R-2R (+ SPEF RC) DC comparator trip voltages via `libngspice0`."""
         assert self._bridge is None, "Call measure_trip_points() before start() or after stop()"
         return adc.measure_trip_points(
             self.r2r_spice,
@@ -704,22 +722,24 @@ class AdcAmsBridge:
             route_rc=self.route_rc,
             channel=channel,
             pdk_root=self._pdk_root,
+            bits=self.bits,
         )
 
     @staticmethod
     def code_voltage(code: int, trips: list[float], vdd: float) -> float:
-        """Return the bin-center analog voltage for 4-bit `code` (0..15) given 15 `trips`."""
-        assert 0 <= code <= 15, f"code {code} out of range 0..15"
+        """Return the bin-center analog voltage for `code` (`0..len(trips)`) given monotonic `trips`."""
+        max_code = len(trips)
+        assert 0 <= code <= max_code, f"code {code} out of range 0..{max_code}"
         step = (trips[-1] - trips[0]) / (len(trips) - 1)
         if code == 0:
             return max(0.0, min(trips[0] - 0.5 * step, 0.5 * trips[0]))
-        if code == 15:
+        if code == max_code:
             return min(vdd, max(trips[-1] + 0.5 * step, 0.5 * (trips[-1] + vdd)))
         return 0.5 * (trips[code - 1] + trips[code])
 
     @staticmethod
     def predict_code(voltage: float, trips: list[float]) -> int:
-        """Return expected 4-bit ADC code for `voltage` given monotonic 15 `trips`."""
+        """Return expected ADC code for `voltage` given monotonic `trips`."""
         return sum(1 for vt in trips if voltage > vt)
 
     def set_voltages(self, voltages: list[float]) -> None:
@@ -728,12 +748,12 @@ class AdcAmsBridge:
         self._apply_voltages()
 
     def set_codes(self, codes: list[int], trips: list[float] | None = None) -> None:
-        """Drive bin-center analog CV voltages for target 4-bit `codes` (0..15)."""
+        """Drive bin-center analog CV voltages for target B-bit `codes`."""
         assert len(codes) == self.channels
         if trips is not None:
             self.set_voltages([self.code_voltage(c, trips, self.vdd) for c in codes])
         else:
-            self.set_voltages([self.vdd * (c + 0.5) / 16.0 for c in codes])
+            self.set_voltages([self.vdd * (c + 0.5) / float(self._levels) for c in codes])
 
     def vsum_voltages(self) -> list[float]:
         assert self._bridge is not None, "AdcAmsBridge not started"
@@ -741,9 +761,11 @@ class AdcAmsBridge:
             self._bridge.get_analog_voltage(f"adc{ch}", "sum_in") for ch in range(self.channels)
         ]
 
-    def build_blocks(self, tmp_dir: Path) -> list:
+    def build_blocks(self, tmp_dir: Path, *, sc_spice_override: Path | None = None) -> list:
         """Prepare ADC SPICE wrapper in `tmp_dir` and return per-channel `AnalogBlock` instances."""
-        wrapper = adc.prepare_ams_spice(tmp_dir, self.r2r_spice, route_rc=self.route_rc)
+        wrapper = adc.prepare_ams_spice(
+            tmp_dir, self.r2r_spice, route_rc=self.route_rc, bits=self.bits
+        )
         mask_state = [0]
         # Keep SPICE `dc 0.0 external` so ngspice does not add a DC offset to `GetVSRCData`;
         # actual runtime voltages are applied immediately via `set_analog_input()` on start.
@@ -759,10 +781,12 @@ class AdcAmsBridge:
                 temp=self.temp,
                 edge_time_ns=self._edge_time_ns,
                 tran_step=self._tran_step,
-                subckt=f"{adc.AMS_SUBCKT}_ch{ch}"
+                subckt=f"{self._ams_subckt}_ch{ch}"
                 if self.route_rc and ch in self.route_rc
-                else adc.AMS_SUBCKT,
+                else self._ams_subckt,
                 pdk_root=self._pdk_root,
+                sc_spice_override=sc_spice_override,
+                bits=self.bits,
             )
             for ch, (_, _, pins) in enumerate(self._insts)
         ]
@@ -778,9 +802,16 @@ class AdcAmsBridge:
         analog_vcd: str | Path | None = None,
     ) -> None:
         from cocotbext.ams import MixedSignalBridge
+        from stuff import cosim as _cosim
 
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="adc_ams_")
-        blocks = self.build_blocks(Path(self._tmp_dir.name))
+        base = Path(self._tmp_dir.name)
+        sc_folded = (
+            _cosim.write_folded_sc_spice(base, pdk_root=self._pdk_root)
+            if self.bits == adc.BITS_8
+            else None
+        )
+        blocks = self.build_blocks(base, sc_spice_override=sc_folded)
         if analog_vcd is not None:
             Path(analog_vcd).parent.mkdir(parents=True, exist_ok=True)
         self._bridge = MixedSignalBridge(
@@ -806,7 +837,7 @@ class AdcAmsBridge:
 
 
 class MixedSignalAmsBridge:
-    """Single-`libngspice0` co-simulation bridge combining `AdcAmsBridge` (4ch) + `DacAmsBridge` (Nch)."""
+    """Single-`libngspice0` co-simulation bridge combining `AdcAmsBridge` + `DacAmsBridge`."""
 
     def __init__(
         self,
@@ -828,12 +859,22 @@ class MixedSignalAmsBridge:
         analog_vcd: str | Path | None = None,
     ) -> None:
         from cocotbext.ams import MixedSignalBridge
+        from stuff import cosim as _cosim
 
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="mixed_ams_")
         base = Path(self._tmp_dir.name)
+        use_folded = self.adc.bits == adc.BITS_8
+        sc_folded = (
+            _cosim.write_folded_sc_spice(base, pdk_root=self.adc._pdk_root) if use_folded else None
+        )
+        dac_opt = (
+            ".options klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9"
+            if use_folded
+            else ".options klu method=gear"
+        )
         blocks = [
-            *self.adc.build_blocks(base / "adc"),
-            *self.dac.build_blocks(base / "dac"),
+            *self.adc.build_blocks(base / "adc", sc_spice_override=sc_folded),
+            *self.dac.build_blocks(base / "dac", sc_spice_override=sc_folded, opt_line=dac_opt),
         ]
         if analog_vcd is not None:
             Path(analog_vcd).parent.mkdir(parents=True, exist_ok=True)

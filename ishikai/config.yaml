@@ -29,28 +29,18 @@ GND_NETS:
 CLOCK_PORT: clk
 CLOCK_PERIOD: 125.0
 
-# Floorplan: 960 x 960 um (VDD_BB mixed-signal macro with 4x 4-bit + 4x 8-bit ramp ADC + 8x 8-bit R-2R DAC)
+# Floorplan: 711.20 x 760.48 um (drop-in footprint matching tt_um_proppy_megabytebeat width;
+# VDD_BB mixed-signal macro with 5x 8-bit ramp ADC + 1x 8-bit R-2R DAC on South ua[5:0])
 FP_SIZING: absolute
-DIE_AREA: [0, 0, 960, 960]
-CORE_AREA: [30, 30, 930, 930]
+DIE_AREA: [0, 0, 711.2, 760.48]
+CORE_AREA: [30, 30, 681.2, 730.48]
 FP_PIN_ORDER_CFG: dir::pin_order.cfg
 FP_MACRO_HORIZONTAL_HALO: 4.8
 FP_MACRO_VERTICAL_HALO: 4.0
 
-# 4x 4-bit + 4x 8-bit self-contained ramp ADC macros near West ua[0..3,12..15] + 8x passive R-2R DAC ladders near East ua[4..11]
+# 5x 8-bit self-contained ramp ADC macros (ua[0..3] CV + ua[5] 1V/Oct track needle)
+# + 1x passive R-2R DAC ladder (ua[4] audio out) along South edge
 MACROS:
-  sc_adc_ramp_1ch_4b:
-    gds:
-      - dir::../gen/adc/sc_adc_ramp_1ch_4b.gds
-    lef:
-      - dir::../gen/adc/sc_adc_ramp_1ch_4b.lef
-    vh:
-      - dir::../adc/sc_adc_ramp_1ch_4b.v
-    lib:
-      "*":
-        - dir::../gen/adc/sc_adc_ramp_1ch_4b.lib
-    spice:
-      - dir::../gen/adc/sc_adc_ramp_1ch_4b.spice
   sc_adc_ramp_1ch_8b:
     gds:
       - dir::../gen/adc/sc_adc_ramp_1ch_8b.gds
@@ -102,11 +92,10 @@ PDN_HPITCH: 60
 PDN_ENABLE_PINS: True
 
 # Protect DAC analog nets/drivers, padring tie outputs, and ua[*] nets from OpenROAD Resizer
-# (ADC drivers/comparators are hardened inside sc_adc_ramp_1ch_{4,8}b; u_icg / u_icg_adc are
+# (ADC drivers/comparators are hardened inside sc_adc_ramp_1ch_8b; u_icg / u_icg_adc are
 #  preserved by Yosys (* keep *) and omitted here so OpenROAD can repair clk_en -> u_icg*/E)
 IGNORE_DISCONNECTED_MODULES:
   - r2r_ladder_8bit
-  - sc_adc_ramp_1ch_4b
   - sc_adc_ramp_1ch_8b
 RSZ_DONT_TOUCH_RX: ".*(u_tiel|u_tieh|u_bufh|u_bufl|u_term|u_buf|u_r2r|term_tie|term_drv|in_drv|^ua\\[).*"
 DESIGN_REPAIR_BUFFER_OUTPUT_PORTS: False

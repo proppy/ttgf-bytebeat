@@ -38,14 +38,15 @@ LINEAR_PPOLYF_MODEL = f"{gf180.RES_MODEL}_lin"
 SPEF_DISABLED = frozenset({"0", "none", "off", "false"})
 
 
-def write_folded_sc_spice(work_dir: Path) -> Path:
+def write_folded_sc_spice(work_dir: Path, *, pdk_root: Path | None = None) -> Path:
     """Fold strictly identical parallel FET fingers in the 8 cosim stdcells into `m=N`.
 
     Algebraically exact for GF180MCU `nfet_06v0`/`pfet_06v0` subcircuits (which pass `m=m`
     directly to `m0` with `ad=as=pd=ps=0`; verified `vecmax = 1.2e-14 V` in ngspice-42).
     Never modifies PDK files; writes `work_dir / "sc_folded.spice"`.
     """
-    sc_joined = re.sub(r"\r?\n\+\s*", " ", gf180.SC_SPICE.read_text(encoding="utf-8"))
+    _, _, sc_spice = gf180.ngspice_pdk_files(pdk_root)
+    sc_joined = re.sub(r"\r?\n\+\s*", " ", sc_spice.read_text(encoding="utf-8"))
     out_blocks = [
         "* Exact m=N parallel-finger folded GF180MCU 7T 5V0 stdcells for closed-loop co-sim",
     ]

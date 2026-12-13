@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""ISHI-KAI 960x960 um macro floorplan, VSRC, PDN profile, and LibreLane config generator."""
+"""ISHI-KAI 711.20x760.48 um 19-pad macro floorplan, VSRC, PDN profile, and LibreLane config generator."""
 
 from __future__ import annotations
 
@@ -16,15 +16,22 @@ from stuff import chip, gf180
 
 ISHIKAI_DIR = Path(__file__).resolve().parent
 
+# Explicit channel-to-ua[k] mapping for the 19-pad TFoM pinout:
+# - ua[0..3]: 4x 8-bit CV ramp ADCs (ch 0..3 -> a, b, c, d)
+# - ua[4]:    1x 8-bit R-2R audio DAC
+# - ua[5]:    5th 8-bit ramp ADC (ch 4 -> 1V/Oct quantized track needle)
+ISHIKAI_DAC_UA_INDICES: tuple[int, ...] = (4,)
+ISHIKAI_ADC8_UA_INDICES: tuple[int, ...] = (0, 1, 2, 3, 5)
+
 _PDN_PROFILE: dict[str, float] = {
     "vdd_v": 5.0,
     "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
     "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
-    "default_decap_pf": 195.0,  # ~37,686 fillcap_4-equiv units in 960x960 um macro
-    "min_decap_pf": 150.0,
-    "n_clkbuf20_gclk": 64.0,  # 8x 8-bit DACs updating simultaneously on gclk (32 kHz)
-    "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on gclk (32 kHz)
-    "n_clkbuf20_adc8": 32.0,  # 4x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)
+    "default_decap_pf": 120.0,  # ~23,166 fillcap_4-equiv units in 711.20x760.48 um macro
+    "min_decap_pf": 90.0,
+    "n_clkbuf20_gclk": 8.0,  # 1x 8-bit DAC updating on gclk (32 kHz)
+    "n_clkinv12_gclk": 0.0,  # 0x 4-bit ADCs (all 5 ADCs are 8-bit)
+    "n_clkbuf20_adc8": 40.0,  # 5x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)
     "adc_sample_period_ns": 3125.0,  # 320 kHz 8-bit ramp period
 }
 
@@ -34,8 +41,17 @@ def calibrated_pdn_profile() -> dict[str, float]:
     return dict(_PDN_PROFILE)
 
 
-def parse_ishikai_pin_order(pin_order_path: Path, die_h: float) -> dict[int, tuple[str, float]]:
-    """Compute expected `(side, y_um)` for every `ua[k]` pin from `ishikai/pin_order.cfg`."""
+def parse_ishikai_pin_order(
+    pin_order_path: Path,
+    die_h: float = 0.0,
+    *,
+    die_w: float = 0.0,
+) -> dict[int, tuple[str, float]]:
+    """Compute expected `(side, coord_um)` for every `ua[k]` pin from `ishikai/pin_order.cfg`.
+
+    For `#S` / `#N` sides, `coord_um` is X across `die_w` (falling back to `die_h` if only one
+    positional span was supplied). For `#W` / `#E` sides, `coord_um` is Y across `die_h`.
+    """
     sides: dict[str, list[str | int]] = {}
     cur_side: str | None = None
     for raw in pin_order_path.read_text(encoding="utf-8").splitlines():
@@ -57,21 +73,24 @@ def parse_ishikai_pin_order(pin_order_path: Path, die_h: float) -> dict[int, tup
         else:
             sides[cur_side].append(line)
 
-    if die_h <= 0:
-        raise RuntimeError(f"Invalid die height for pin order: die_h={die_h}")
-    n_tracks = int(math.floor(die_h / gf180.M3_PITCH))
     ua_positions: dict[int, tuple[str, float]] = {}
-    for side in ("W", "E"):
+    for side in ("S", "N", "W", "E"):
         entries = sides.get(side, [])
         if not entries:
             continue
+        is_horiz = side in ("S", "N")
+        span = (die_w if die_w > 0 else die_h) if is_horiz else die_h
+        if span <= 0:
+            raise RuntimeError(f"Invalid die span for pin order on side {side}: span={span}")
+        pitch = gf180.SITE_W if is_horiz else gf180.M3_PITCH
+        n_tracks = int(math.floor(span / pitch))
         total_slots = sum(item if isinstance(item, int) else 1 for item in entries)
         if total_slots < 1:
             raise RuntimeError(f"Invalid pin order slot count ({total_slots}) on side {side}")
         tracks_per_pin = n_tracks // total_slots
         if tracks_per_pin < 1:
             raise RuntimeError(
-                f"Die height {die_h} um has only {n_tracks} M3 tracks "
+                f"Die span {span} um has only {n_tracks} tracks "
                 f"for {total_slots} pin slots on side {side}"
             )
         used_tracks = tracks_per_pin * (total_slots - 1) + 1
@@ -83,7 +102,7 @@ def parse_ishikai_pin_order(pin_order_path: Path, die_h: float) -> dict[int, tup
             m_ua = re.fullmatch(r"ua\\\[(\d+)\\\]", item) or re.fullmatch(r"ua\[(\d+)\]", item)
             if m_ua:
                 ch = int(m_ua.group(1))
-                ua_positions[ch] = (side, round(cur_track * gf180.M3_PITCH, 2))
+                ua_positions[ch] = (side, round(cur_track * pitch, 2))
             cur_track += tracks_per_pin
     return ua_positions
 
@@ -244,6 +263,103 @@ def _validate_ishikai_stdcells(
                 )
 
 
+def _plan_south_staggered_macros(
+    specs: list[chip.AnalogMacroSpec],
+    ua_pins: dict[int, tuple[str, float]],
+    row_x0: float,
+    row_x1: float,
+    row_y0: float,
+    core_x0: float,
+    core_x1: float,
+) -> tuple[dict[str, tuple[float, float]], dict[str, str]]:
+    """Place South-edge macros in 2 staggered rows (Row 0: 4 macros, Row 1: 2 corridor ADCs).
+
+    In the 19-pad TFoM layout (`ua[5..0]` left-to-right across 711.20 um):
+    - Row 0 (`y = 47.04 um`): `ua[5]` (Needle ADC, FN), `ua[4]` (Audio DAC, N), `ua[2]` (CV c ADC, N),
+      `ua[0]` (CV a ADC, N), leaving ~90 um open routing corridors centered on `ua[3]` and `ua[1]`.
+    - Row 1 (`y = 109.76 um`): `ua[3]` (CV d ADC, FN) and `ua[1]` (CV b ADC, FN), with `adc_in`
+      aligned within ~1 um of their South `ua[3]` / `ua[1]` pins so routes drop straight down
+      through the Row 0 corridors without crossing any poly resistors, while leaving the entire
+      region above `ua[4]` (`DAC0`) unobstructed for its 9x `clkbuf_20` drivers.
+    """
+    ltr_specs = sorted(specs, key=lambda s: ua_pins[s.ua_idx][1])
+    row0_y = chip.snap_up(row_y0 + 4 * gf180.ROW_H, 2 * gf180.ROW_H)  # 47.04
+    row1_y = chip.snap_up(
+        row0_y + chip.ADC8_MACRO_H + 2.0 * chip.FP_MACRO_VERTICAL_HALO + 3 * gf180.ROW_H,
+        2 * gf180.ROW_H,
+    )  # 109.76
+
+    # Margin from macro edge to halo+endcap outer boundary (snapped to SITE_W = 0.56 um)
+    pad_x = chip.snap_up(chip.FP_MACRO_HORIZONTAL_HALO + gf180.ENDCAP_W, gf180.SITE_W)  # 6.16
+    min_mx = chip.snap_up(core_x0 + pad_x, gf180.SITE_W)  # 37.52
+
+    def _clamp_mx(desired: float, w: float) -> float:
+        max_mx = chip.snap_down(core_x1 - pad_x - w, gf180.SITE_W)
+        return max(min_mx, min(max_mx, chip.snap_nearest(desired, gf180.SITE_W)))
+
+    coords_by_path: dict[str, tuple[float, float]] = {}
+    orient_by_path: dict[str, str] = {}
+
+    if len(ltr_specs) == 6:
+        # Canonical 6-macro staggered 4 + 2 packing: Row 0 = indices (0, 1, 3, 5), Row 1 = (2, 4)
+        s0, s1, s2, s3, s4, s5 = ltr_specs
+
+        # Row 0 left pair: leftmost ADC (FN) + adjacent DAC (N)
+        mx0 = max(min_mx, chip.snap_up(row_x0 + 10.08, gf180.SITE_W))  # 40.32
+        coords_by_path[s0.path] = (mx0, row0_y)
+        orient_by_path[s0.path] = "FN"
+
+        gap_x = chip.snap_up(2.0 * pad_x + 1.12, gf180.SITE_W)  # 13.44 um macro-to-macro gap
+        mx1_min = round(mx0 + s0.w + gap_x, 2)
+        mx1_des = ua_pins[s1.ua_idx][1] - s1.pin_x
+        mx1 = _clamp_mx(max(mx1_min, mx1_des), s1.w)
+        coords_by_path[s1.path] = (mx1, row0_y)
+        orient_by_path[s1.path] = "N"
+
+        # Row 0 rightmost ADC (N) flush near right core edge
+        mx5 = _clamp_mx(core_x1 - pad_x - s5.w, s5.w)
+        coords_by_path[s5.path] = (mx5, row0_y)
+        orient_by_path[s5.path] = "N"
+
+        # Row 0 middle-right ADC (N) centered between DAC0 and ADC0 to open symmetric corridors
+        # around ua[3] (s2) and ua[1] (s4)
+        mid_avail_x0 = mx1 + s1.w + gap_x
+        mid_avail_x1 = mx5 - gap_x - s3.w
+        mx3_center = 0.5 * (mid_avail_x0 + mid_avail_x1)
+        mx3_des = ua_pins[s3.ua_idx][1] - s3.pin_x
+        mx3 = _clamp_mx(max(mid_avail_x0, min(mid_avail_x1, 0.5 * (mx3_center + mx3_des))), s3.w)
+        coords_by_path[s3.path] = (mx3, row0_y)
+        orient_by_path[s3.path] = "N"
+
+        # Row 1 corridor ADCs (FN -> adc_in at mx + (w - pin_x) = mx + 2.96 um, aligned on ua[3]/ua[1])
+        for s_up in (s2, s4):
+            fn_pin_x = round(s_up.w - s_up.pin_x, 2)
+            mx_up = _clamp_mx(ua_pins[s_up.ua_idx][1] - fn_pin_x, s_up.w)
+            coords_by_path[s_up.path] = (mx_up, row1_y)
+            orient_by_path[s_up.path] = "FN"
+        return coords_by_path, orient_by_path
+
+    # Generic fallback for other South-edge macro counts: greedy 2-row packing
+    row0_cursor = min_mx
+    row1_cursor = min_mx
+    gap_x = chip.snap_up(2.0 * pad_x + 1.12, gf180.SITE_W)
+    for idx, spec in enumerate(ltr_specs):
+        pin_x_target = ua_pins[spec.ua_idx][1]
+        use_row0 = (idx % 2 == 0) or (spec.cell == chip.DAC_CELL_NAME)
+        if use_row0 and row0_cursor + spec.w <= core_x1 - pad_x + 1e-6:
+            mx = _clamp_mx(max(row0_cursor, pin_x_target - spec.pin_x), spec.w)
+            coords_by_path[spec.path] = (mx, row0_y)
+            orient_by_path[spec.path] = "N"
+            row0_cursor = round(mx + spec.w + gap_x, 2)
+        else:
+            fn_pin_x = round(spec.w - spec.pin_x, 2)
+            mx = _clamp_mx(max(row1_cursor, pin_x_target - fn_pin_x), spec.w)
+            coords_by_path[spec.path] = (mx, row1_y)
+            orient_by_path[spec.path] = "FN" if spec.cell != chip.DAC_CELL_NAME else "N"
+            row1_cursor = round(mx + spec.w + gap_x, 2)
+    return coords_by_path, orient_by_path
+
+
 def plan_ishikai_placements(
     verilog_path: Path,
     base_cfg: dict[str, Any],
@@ -252,17 +368,28 @@ def plan_ishikai_placements(
     adc8_verilog_path: Path | None = None,
     adc8_inst: str = "u_adc_ramp_8b",
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
-    """Compute ISHI-KAI 960x960 macro self-contained ADC & passive DAC + driver placements."""
+    """Compute ISHI-KAI macro self-contained ADC & passive DAC + driver placements."""
     resolved_adc8 = adc8_verilog_path
     if resolved_adc8 is None:
         sibling = verilog_path.with_name("adc_ramp_8b.v")
         if sibling.is_file():
             resolved_adc8 = sibling
+
+    # Detect 19-pad TFoM layout (1x DAC + 5x 8b ADC, 0x 4b ADC) vs legacy West/East layout
+    n_adc4 = len(chip.find_adc_macro_instances(verilog_path, core_inst=core_inst))
+    n_dac = len(chip.find_dac_macro_instances(verilog_path, core_inst=core_inst))
+    adc8_src = resolved_adc8 if resolved_adc8 is not None else verilog_path
+    adc8_inst_eff = adc8_inst if resolved_adc8 is not None else core_inst
+    n_adc8 = len(chip.find_adc8_macro_instances(adc8_src, adc8_inst=adc8_inst_eff))
+
+    use_19pad_map = n_adc4 == 0 and n_dac == 1 and n_adc8 == 5
     specs = chip.build_macro_specs(
         verilog_path,
         core_inst=core_inst,
         adc8_verilog_path=resolved_adc8,
         adc8_inst=adc8_inst,
+        dac_ua_indices=ISHIKAI_DAC_UA_INDICES if use_19pad_map else None,
+        adc8_ua_indices=ISHIKAI_ADC8_UA_INDICES if use_19pad_map else None,
     )
 
     die_area = base_cfg["DIE_AREA"]
@@ -280,112 +407,116 @@ def plan_ishikai_placements(
         or ca_y1 > die_y1 + 1e-6
     ):
         raise RuntimeError(f"CORE_AREA {core_area} exceeds DIE_AREA {die_area}")
+    die_w = die_x1 - die_x0
     die_h = die_y1 - die_y0
-    ua_pins = parse_ishikai_pin_order(pin_order_path, die_h=die_h)
+    ua_pins = parse_ishikai_pin_order(pin_order_path, die_h=die_h, die_w=die_w)
     for spec in specs:
         if spec.ua_idx not in ua_pins:
-            raise RuntimeError(f"ua[{spec.ua_idx}] not found on #W or #E in {pin_order_path}")
+            raise RuntimeError(f"ua[{spec.ua_idx}] not found in {pin_order_path}")
 
     # Exact OpenROAD core row grid (mirrors IFP-0028 snapping of CORE_AREA)
     row_x0 = chip.snap_up(ca_x0, gf180.SITE_W)  # 30.24
     row_y0 = chip.snap_up(ca_y0, gf180.ROW_H)  # 31.36 (ROW_0, N)
-    row_x1 = chip.snap_down(ca_x1, gf180.SITE_W)  # 929.60
-    row_y1 = chip.snap_down(ca_y1, gf180.ROW_H)  # 929.04 (top of ROW_228)
+    row_x1 = chip.snap_down(ca_x1, gf180.SITE_W)  # 680.96
+    row_y1 = chip.snap_down(ca_y1, gf180.ROW_H)  # 729.12
     core_x0 = round(row_x0 + gf180.ENDCAP_W, 2)  # 31.36
-    core_x1 = round(row_x1 - gf180.ENDCAP_W, 2)  # 928.48
+    core_x1 = round(row_x1 - gf180.ENDCAP_W, 2)  # 679.84
     if core_x1 <= core_x0 + 1e-6 or row_y1 <= row_y0 + 2 * gf180.ROW_H + 1e-6:
         raise RuntimeError(
             f"Snapped core region [{core_x0}, {row_y0}, {core_x1}, {row_y1}] is empty or too small"
         )
 
-    # Vertical placement constraints:
-    # - snap macro Y to even ROW_H (2 * 3.92 = 7.84 um) for uniform row parity
-    # - keep >= 10 rows above bottom core edge; leave 7 clean driver rows above top East DAC
-    min_my = chip.snap_up(row_y0 + 10 * gf180.ROW_H, 2 * gf180.ROW_H)  # 70.56
-    max_dac_my = chip.snap_down(
-        row_y1 - 2 * gf180.ROW_H - 14 * gf180.ROW_H, 2 * gf180.ROW_H
-    )  # 862.40
-    max_adc8_my = chip.snap_down(
-        row_y1 - 2 * gf180.ROW_H - 12 * gf180.ROW_H, 2 * gf180.ROW_H
-    )  # 870.24
-    max_adc_my = chip.snap_down(
-        row_y1 - 2 * gf180.ROW_H - 8 * gf180.ROW_H, 2 * gf180.ROW_H
-    )  # 885.92
-
     coords_by_path: dict[str, tuple[float, float]] = {}
-    for side in ("W", "E"):
-        side_specs = sorted(
-            (s for s in specs if ua_pins[s.ua_idx][0] == side),
-            key=lambda s: ua_pins[s.ua_idx][1],
+    orient_by_path: dict[str, str] = {}
+
+    south_specs = [s for s in specs if ua_pins[s.ua_idx][0] == "S"]
+    we_specs = [s for s in specs if ua_pins[s.ua_idx][0] in ("W", "E")]
+    if south_specs and we_specs:
+        raise RuntimeError(
+            "Mixing #S and #W/#E analog pins in ishikai/pin_order.cfg is unsupported"
         )
-        if not side_specs:
-            continue
-        max_ys = [
-            max_dac_my
-            if s.cell == chip.DAC_CELL_NAME
-            else (max_adc8_my if s.cell == chip.ADC8_CELL_NAME else max_adc_my)
-            for s in side_specs
-        ]
-        pitches: list[float] = []
-        for lower, _upper in zip(side_specs[:-1], side_specs[1:], strict=True):
-            if lower.cell == chip.DAC_CELL_NAME:
-                pitch_rows = 20
-            elif lower.cell == chip.ADC8_CELL_NAME:
-                pitch_rows = 14
-            else:
-                pitch_rows = 10
-            pitches.append(round(pitch_rows * gf180.ROW_H, 2))
-        ys = [
-            max(
-                min_my,
-                min(max_y, chip.snap_nearest(ua_pins[s.ua_idx][1] - s.pin_y, 2 * gf180.ROW_H)),
+
+    if south_specs:
+        coords_by_path, orient_by_path = _plan_south_staggered_macros(
+            specs=south_specs,
+            ua_pins=ua_pins,
+            row_x0=row_x0,
+            row_x1=row_x1,
+            row_y0=row_y0,
+            core_x0=core_x0,
+            core_x1=core_x1,
+        )
+    else:
+        min_my = chip.snap_up(row_y0 + 10 * gf180.ROW_H, 2 * gf180.ROW_H)
+        max_dac_my = chip.snap_down(row_y1 - 2 * gf180.ROW_H - 14 * gf180.ROW_H, 2 * gf180.ROW_H)
+        max_adc8_my = chip.snap_down(row_y1 - 2 * gf180.ROW_H - 12 * gf180.ROW_H, 2 * gf180.ROW_H)
+        max_adc_my = chip.snap_down(row_y1 - 2 * gf180.ROW_H - 8 * gf180.ROW_H, 2 * gf180.ROW_H)
+        for side in ("W", "E"):
+            side_specs = sorted(
+                (s for s in specs if ua_pins[s.ua_idx][0] == side),
+                key=lambda s: ua_pins[s.ua_idx][1],
             )
-            for s, max_y in zip(side_specs, max_ys, strict=True)
-        ]
-        # Forward pass: enforce minimum vertical pitch going upward
-        for i in range(1, len(ys)):
-            if ys[i] < ys[i - 1] + pitches[i - 1] - 1e-6:
-                ys[i] = round(ys[i - 1] + pitches[i - 1], 2)
-        # Backward pass: if top ladder exceeded its ceiling, pull the stack down cleanly
-        if ys[-1] > max_ys[-1] + 1e-6:
-            ys[-1] = max_ys[-1]
-            for i in range(len(ys) - 2, -1, -1):
-                if ys[i] > ys[i + 1] - pitches[i] + 1e-6:
-                    ys[i] = round(ys[i + 1] - pitches[i], 2)
-        if ys[0] < min_my - 1e-6 or any(
-            y > max_y + 1e-6 for y, max_y in zip(ys, max_ys, strict=True)
-        ):
-            raise RuntimeError(f"Cannot pack {len(side_specs)} macros on side {side}: {ys}")
-        for s, my in zip(side_specs, ys, strict=True):
-            # West ADCs at x = row_x0 + 11.20 (41.44 um): cleanly straddle Metal4 PDN stripe pair 0
-            # ([46.32..56.32]; 8-bit ADCs also straddle stripe pair 1 [106.32..116.32]) while
-            # placing FN-flipped `adc_in` ~45 um from West `ua[0..3,12..15]` pins.
-            mx = round(row_x0 + 11.20, 2) if side == "W" else round(row_x1 - s.w - 38.64, 2)
-            coords_by_path[s.path] = (mx, my)
+            if not side_specs:
+                continue
+            max_ys = [
+                max_dac_my
+                if s.cell == chip.DAC_CELL_NAME
+                else (max_adc8_my if s.cell == chip.ADC8_CELL_NAME else max_adc_my)
+                for s in side_specs
+            ]
+            pitches: list[float] = []
+            for lower, _upper in zip(side_specs[:-1], side_specs[1:], strict=True):
+                if lower.cell == chip.DAC_CELL_NAME:
+                    pitch_rows = 20
+                elif lower.cell == chip.ADC8_CELL_NAME:
+                    pitch_rows = 14
+                else:
+                    pitch_rows = 10
+                pitches.append(round(pitch_rows * gf180.ROW_H, 2))
+            ys = [
+                max(
+                    min_my,
+                    min(
+                        max_y,
+                        chip.snap_nearest(ua_pins[s.ua_idx][1] - s.pin_y, 2 * gf180.ROW_H),
+                    ),
+                )
+                for s, max_y in zip(side_specs, max_ys, strict=True)
+            ]
+            for i in range(1, len(ys)):
+                if ys[i] < ys[i - 1] + pitches[i - 1] - 1e-6:
+                    ys[i] = round(ys[i - 1] + pitches[i - 1], 2)
+            if ys[-1] > max_ys[-1] + 1e-6:
+                ys[-1] = max_ys[-1]
+                for i in range(len(ys) - 2, -1, -1):
+                    if ys[i] > ys[i + 1] - pitches[i] + 1e-6:
+                        ys[i] = round(ys[i + 1] - pitches[i], 2)
+            if ys[0] < min_my - 1e-6 or any(
+                y > max_y + 1e-6 for y, max_y in zip(ys, max_ys, strict=True)
+            ):
+                raise RuntimeError(f"Cannot pack {len(side_specs)} macros on side {side}: {ys}")
+            for s, my in zip(side_specs, ys, strict=True):
+                mx = round(row_x0 + 11.20, 2) if side == "W" else round(row_x1 - s.w - 38.64, 2)
+                coords_by_path[s.path] = (mx, my)
+                orient_by_path[s.path] = (
+                    "FN"
+                    if (s.cell in (chip.ADC_CELL_NAME, chip.ADC8_CELL_NAME) and side == "W")
+                    else "N"
+                )
 
     _validate_ishikai_macros(specs, coords_by_path, ua_pins, core_x0, core_x1, row_y0, row_y1)
 
-    orient_by_path: dict[str, str] = {}
     macros_by_cell: dict[str, dict[str, dict[str, Any]]] = {}
     for spec in specs:
         mx, my = coords_by_path[spec.path]
-        orient = (
-            "FN"
-            if (
-                spec.cell in (chip.ADC_CELL_NAME, chip.ADC8_CELL_NAME)
-                and ua_pins[spec.ua_idx][0] == "W"
-            )
-            else "N"
-        )
-        orient_by_path[spec.path] = orient
         macros_by_cell.setdefault(spec.cell, {})[spec.path] = {
             "location": [mx, my],
-            "orientation": orient,
+            "orientation": orient_by_path[spec.path],
         }
 
     # Model OpenROAD cut_rows + tapcell exactly: any macro's top/bottom boundary row gets
     # double-density taps (19.04 um pitch) across the ENTIRE core width, and rows cut by a
-    # West macro restart their right sub-row tapcell phase from the macro's right endcap.
+    # macro restart their right sub-row tapcell phase from the macro's right endcap.
     macro_boxes = [
         (
             coords_by_path[spec.path][0],
@@ -403,20 +534,21 @@ def plan_ishikai_placements(
         macro_boxes=macro_boxes,
     )
 
-    # Build tapcell-free driver row lists for passive East DAC ladders only
-    # (ADC drivers and comparators are hardened inside `sc_adc_ramp_1ch_{4,8}b`).
+    # Build tapcell-free driver row lists for passive DAC ladders only
+    # (ADC drivers and comparators are hardened inside `sc_adc_ramp_1ch_8b`).
     dac_specs = [spec for spec in specs if spec.cell == chip.DAC_CELL_NAME]
-    side_rows: dict[str, list[tuple[float, bool, float]]] = {"W": [], "E": []}
-    side_seen_ys: dict[str, set[float]] = {"W": set(), "E": set()}
+    side_rows: dict[str, list[tuple[float, bool, float]]] = {"S": [], "W": [], "E": []}
+    side_seen_ys: dict[str, set[float]] = {"S": set(), "W": set(), "E": set()}
     bottom_boundary_y = round(row_y0 + gf180.ROW_H, 2)  # skip ROW_0 (double-density taps)
-    top_boundary_y = round(row_y1 - gf180.ROW_H, 2)  # ROW_228 (925.12, double-density taps)
+    top_boundary_y = round(row_y1 - gf180.ROW_H, 2)  # top row (double-density taps)
     for spec in dac_specs:
         side = ua_pins[spec.ua_idx][0]
         _, my = coords_by_path[spec.path]
         first_above_y = (
             chip.snap_up(my + spec.h + chip.FP_MACRO_VERTICAL_HALO, gf180.ROW_H) + gf180.ROW_H
         )
-        for r in range(7):
+        above_span = 14 if side == "S" else 7
+        for r in range(above_span):
             ry = round(first_above_y + r * gf180.ROW_H, 2)
             if ry >= top_boundary_y - 1e-6 or ry in boundary_rows or ry in side_seen_ys[side]:
                 continue
@@ -440,7 +572,7 @@ def plan_ishikai_placements(
             side_rows[side].append((ry, is_fs, tap0))
 
     # Include each macro's top/bottom double-density tap boundary rows over its X halo span so
-    # opposite-side stdcells on narrow dies can never land on another macro's boundary taps.
+    # stdcells can never land on another macro's boundary taps.
     obstacles = [
         (
             coords_by_path[spec.path][0] - chip.FP_MACRO_HORIZONTAL_HALO,
@@ -462,7 +594,7 @@ def plan_ishikai_placements(
     ]
     drv_placements: dict[str, dict[str, Any]] = {}
     placed_drv_obstacles: list[tuple[float, float, float, float]] = []
-    for side in ("W", "E"):
+    for side in ("S", "W", "E"):
         side_dac_specs = [spec for spec in dac_specs if ua_pins[spec.ua_idx][0] == side]
         if not side_dac_specs:
             continue
@@ -589,6 +721,22 @@ def plan_ishikai_vsrc_locations(
     m5_y0_vdd = 48.01
     m5_y0_gnd = 54.01
 
+    # Select 3 West/East Metal5 stripe indices near 25%, 50%, 75% of core height (strictly inside)
+    valid_ks = [
+        k
+        for k in range(1, int(math.floor((row_y1 - m5_y0_gnd) / hpitch)) + 1)
+        if m5_y0_vdd + k * hpitch >= row_y0 + 10.0 and m5_y0_gnd + k * hpitch <= row_y1 - 10.0
+    ]
+    if len(valid_ks) >= 3:
+        stripe_ks = tuple(
+            dict.fromkeys(
+                valid_ks[min(len(valid_ks) - 1, max(0, round(frac * (len(valid_ks) - 1))))]
+                for frac in (0.25, 0.50, 0.75)
+            )
+        )
+    else:
+        stripe_ks = tuple(valid_ks) or (1,)
+
     def _ring_perimeter_points(
         ring_idx: int, voltage: float
     ) -> list[tuple[float, float, float, float]]:
@@ -605,10 +753,9 @@ def plan_ishikai_vsrc_locations(
             x = round(x_w + frac * (x_e - x_w), 2)
             pts.append((x, y_s, hwidth, voltage))
             pts.append((x, y_n, hwidth, voltage))
-        # West & East perimeter Metal5 stripe-to-ring endpoints snapped to exact Metal5 stripe
-        # centers (k in {3, 7, 11} -> ~25%, ~50%, ~75% macro height; 0 um snap offset in PSM).
+        # West & East perimeter Metal5 stripe-to-ring endpoints snapped to exact Metal5 stripe centers
         m5_y0 = m5_y0_vdd if ring_idx == 0 else m5_y0_gnd
-        for k in (3, 7, 11):
+        for k in stripe_ks:
             y = round(m5_y0 + k * hpitch, 2)
             pts.append((x_w, y, vwidth, voltage))
             pts.append((x_e, y, vwidth, voltage))
