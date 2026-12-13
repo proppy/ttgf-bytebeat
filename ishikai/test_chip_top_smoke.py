@@ -9,7 +9,7 @@ bundle:
   2. Hierarchical SPICE port-order & port-count parity (`final/spice/megabytebeat_macro.spice`
      vs `macros/*/*.spice`) and clean `ngspice -b` link/parse after replacing empty analog
      macro blackbox stubs with the real macro subcircuits.
-  3. KLayout GDS merge into a mock `chip_top` cell (`711.20 x 760.48 um`, 0 empty/unresolved child
+  3. KLayout GDS merge into a mock `chip_top` cell (`896.00 x 760.48 um`, 0 empty/unresolved child
      cells) and LEF pin-edge contract (`0` West/East signal pins, exact North digital pins
      and South `ua[5:0]` analog pins, and `VDD_BB`/`VSS` on both `Metal4` and `Metal5`).
   4. Verilog `.vh` / `.nl.v` / `.pnl.v` compilation inside `ishikai/tb_chip_top_smoke.v`
@@ -39,7 +39,7 @@ from ishikai import stage_bundle  # noqa: E402
 from stuff import analog, gf180  # noqa: E402
 
 CHIP_TOP_WRAPPER_V = ISHIKAI_DIR / "tb_chip_top_smoke.v"
-MACRO_W_UM = 711.20
+MACRO_W_UM = 896.00
 MACRO_H_UM = 760.48
 
 EXPECTED_NORTH_PINS: frozenset[str] = frozenset(
@@ -374,7 +374,7 @@ def _parse_lef_macro(lef_text: str) -> tuple[tuple[float, float], dict[str, dict
 
 
 def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
-    """Verify KLayout GDS merge into mock `chip_top` (711.20x760.48, 0 empty cells) & LEF pin edges."""
+    """Verify KLayout GDS merge into mock `chip_top` (896.00x760.48, 0 empty cells) & LEF pin edges."""
     import klayout.db as kdb
 
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -699,7 +699,7 @@ library (megabytebeat_macro) {
         encoding="utf-8",
     )
 
-    # 3. Valid 711.20x760.48 um GDS + matching LEF with 0 West/East signal pins & Metal4/Metal5 PG pins.
+    # 3. Valid 896.00x760.48 um GDS + matching LEF with 0 West/East signal pins & Metal4/Metal5 PG pins.
     layout = kdb.Layout()
     layout.dbu = 0.001
     top = layout.create_cell("megabytebeat_macro")

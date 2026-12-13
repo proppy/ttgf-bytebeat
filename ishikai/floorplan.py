@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""ISHI-KAI 711.20x760.48 um 19-pad macro floorplan, VSRC, PDN profile, and LibreLane config generator."""
+"""ISHI-KAI 896.00x760.48 um 19-pad macro floorplan, VSRC, PDN profile, and LibreLane config generator."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ _PDN_PROFILE: dict[str, float] = {
     "vdd_v": 5.0,
     "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
     "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
-    "default_decap_pf": 70.0,  # ~13,500 fillcap_4-equiv units at ~67% util in 711.20x760.48 um macro
-    "min_decap_pf": 55.0,
+    "default_decap_pf": 100.0,  # ~19,300 fillcap_4-equiv units at ~60% util in 896.00x760.48 um macro
+    "min_decap_pf": 80.0,
     "n_clkbuf20_gclk": 8.0,  # 1x 8-bit DAC updating on gclk (32 kHz)
     "n_clkinv12_gclk": 0.0,  # 0x 4-bit ADCs (all 5 ADCs are 8-bit)
     "n_clkbuf20_adc8": 40.0,  # 5x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)
@@ -274,7 +274,7 @@ def _plan_south_staggered_macros(
 ) -> tuple[dict[str, tuple[float, float]], dict[str, str]]:
     """Place South-edge macros in 2 staggered rows (Row 0: 4 macros, Row 1: 2 corridor ADCs).
 
-    In the 19-pad TFoM layout (`ua[5..0]` left-to-right across 711.20 um):
+    In the 19-pad TFoM layout (`ua[5..0]` left-to-right across 896.00 um):
     - Row 0 (`y = 47.04 um`): `ua[5]` (Needle ADC, FN), `ua[4]` (Audio DAC, N), `ua[2]` (CV c ADC, N),
       `ua[0]` (CV a ADC, N), leaving ~90 um open routing corridors centered on `ua[3]` and `ua[1]`.
     - Row 1 (`y = 109.76 um`): `ua[3]` (CV d ADC, FN) and `ua[1]` (CV b ADC, FN), with `adc_in`

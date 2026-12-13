@@ -32,11 +32,12 @@ GND_NETS:
 CLOCK_PORT: clk
 CLOCK_PERIOD: 125.0
 
-# Floorplan: 711.20 x 760.48 um (drop-in footprint matching tt_um_proppy_megabytebeat width;
+# Floorplan: 896.00 x 760.48 um (exact 0.56 um site multiple; centered at (520, 490) in
+# ISHI-KAI Run 3 chip_top with >100 um West/East M5 bar clearance and 49.5 um below ne555_core M5;
 # VDD_BB mixed-signal macro with 5x 8-bit ramp ADC + 1x 8-bit R-2R DAC on South ua[5:0])
 FP_SIZING: absolute
-DIE_AREA: [0, 0, 711.2, 760.48]
-CORE_AREA: [30, 30, 681.2, 730.48]
+DIE_AREA: [0, 0, 896.0, 760.48]
+CORE_AREA: [30, 30, 866.0, 730.48]
 FP_PIN_ORDER_CFG: dir::pin_order.cfg
 FP_MACRO_HORIZONTAL_HALO: 4.8
 FP_MACRO_VERTICAL_HALO: 4.0
@@ -152,8 +153,8 @@ EXTRA_EXCLUDED_CELLS:
 # (Liberty max_cap = 1.974 pF) to fail at 0.21-0.26 pF; 0.5 pF matches CTS_MAX_CAP while
 # OpenSTA still enforces every weaker cell's Liberty max_capacitance and 3.0 ns max_transition.
 # 8 MHz / 32 kHz audio macro has >100x gclk timing margin; AREA 2 + 0 cell padding +
-# excluding weak 3/4-stack compound cells + 0% pre-GRT / 15% post-GRT slew margin
-# (matching ttgf/config.json) avoids the ~5,000-buffer blowup and DPL overlap on 711.20x760.48 um.
+# excluding weak 3/4-stack compound cells + 0% pre-GRT / 20% post-GRT slew margin
+# (matching ttgf/config.json) avoids buffer blowup and closes 0 slew vios across all 9 corners.
 SYNTH_STRATEGY: "AREA 2"
 GPL_CELL_PADDING: 0
 DPL_CELL_PADDING: 0
@@ -171,7 +172,7 @@ DESIGN_REPAIR_MAX_SLEW_PCT: 0
 DESIGN_REPAIR_MAX_CAP_PCT: 0
 RUN_POST_GRT_DESIGN_REPAIR: True
 RUN_POST_GRT_RESIZER_TIMING: True
-GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 15
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 20
 GRT_DESIGN_REPAIR_MAX_CAP_PCT: 5
 CTS_DISTANCE_BETWEEN_BUFFERS: 80
 CTS_SINK_CLUSTERING_SIZE: 8
@@ -195,7 +196,7 @@ LAYERS_RC:
     Metal3: {res: 0.250, cap: 0.00026}
     Metal4: {res: 0.250, cap: 0.00026}
     Metal5: {res: 0.065, cap: 0.00026}
-PL_TARGET_DENSITY_PCT: 65
+PL_TARGET_DENSITY_PCT: 55
 GRT_ALLOW_CONGESTION: True
 PL_RESIZER_HOLD_SLACK_MARGIN: 0.5
 GRT_RESIZER_HOLD_SLACK_MARGIN: 0.2
