@@ -149,7 +149,7 @@ async def cocotb_legacy_reset_high_emits_edge(dut):
 
 @cocotb.test()
 async def cocotb_suppress_reset_edge_held_high(dut):
-    """Verify `SUPPRESS_RESET_EDGE=1` emits 0 spurious edges when held HIGH across reset, then tracks 1->0->1."""
+    """Verify `SUPPRESS_RESET_EDGE=1` emits 0 spurious edges when held HIGH across reset."""
     await _reset_with_async_in(dut, async_in=1)
 
     # Hold async_in=1 across reset release with both tick_en=0 and tick_en=1: zero spurious edges.
@@ -157,6 +157,14 @@ async def cocotb_suppress_reset_edge_held_high(dut):
     assert await _step(dut, async_in=1, tick_en=0) == (1, 0, 1)  # tick 2: arm=2 -> masked
     assert await _step(dut, async_in=1, tick_en=0) == (1, 0, 1)  # tick 3: arm=3, pend=0
     assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)  # tick 4: remains quiet
+
+
+@cocotb.test()
+async def cocotb_suppress_reset_edge_rearms_after_drop(dut):
+    """Verify `SUPPRESS_RESET_EDGE=1` still captures a real `1 -> 0 -> 1` edge after held-HIGH reset."""
+    await _reset_with_async_in(dut, async_in=1)
+    for _ in range(3):
+        assert (await _step(dut, async_in=1, tick_en=1))[1] == 0
 
     # Drop LOW (1 -> 0) and then rise HIGH (0 -> 1): emits exactly 1 rising edge.
     assert await _step(dut, async_in=0, tick_en=0) == (1, 0, 1)
@@ -167,7 +175,14 @@ async def cocotb_suppress_reset_edge_held_high(dut):
     assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)  # cleared on tick_en
     assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
 
-    # Mid-run synchronous reset while async_in=1 is still held HIGH re-arms cleanly (0 spurious edges).
+
+@cocotb.test()
+async def cocotb_suppress_reset_edge_midrun_reset(dut):
+    """Verify mid-run synchronous reset while `async_in=1` re-arms with 0 spurious edges."""
+    await _reset_with_async_in(dut, async_in=1)
+    for _ in range(3):
+        assert (await _step(dut, async_in=1, tick_en=1))[1] == 0
+
     dut.rst.value = 1
     assert await _step(dut, async_in=1, tick_en=1) == (0, 0, 0)
     dut.rst.value = 0
@@ -257,9 +272,10 @@ def test_input_sync_suppress_reset_edge(tmp_path: Path) -> None:
         test_filter=(
             "cocotb_(2ff_sync_latency|short_pulse_stretch_and_clear|"
             "held_high_single_rising_edge|suppress_reset_edge_held_high|"
+            "suppress_reset_edge_rearms_after_drop|suppress_reset_edge_midrun_reset|"
             "suppress_reset_edge_low_then_rise)"
         ),
-        min_tests=5,
+        min_tests=7,
     )
 
 

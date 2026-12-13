@@ -2,16 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Tiny Tapeout TTGF26c top-level specialization composed from target-agnostic building blocks:
-//   - `MegaBytebeatTT`: 1-bit `en` fanout to `AdcRamp` and `TtSynth`
-//   - `adc_ramp::AdcRamp<u32:4, false>`: 4x 4-bit ramp ADCs (raw, 0 hyst FFs)
-//   - `TtSynth`: Mode 5 preset (`0x0a2a`) bypass with live background ADC sweep +
+//   - `adc_ramp::AdcState<u32:4, false>`: 4x 4-bit ramp ADCs (raw, 0 hyst FFs)
+//   - `MegaBytebeatTT`: Mode 5 preset (`0x0a2a`) bypass with live background ADC sweep +
 //     `megabytebeat::MegaBytebeatState<5, false>` (`/4` 8 kHz strobe + 5-track bytebeat + fixed-256
 //     transport) + 2 muxed 8-bit R-2R DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF
 //     characterization modes on `dac0_sel` (`ui_in[4:2]`) codes 5 (preset), 6 (DAC char),
 //     7 (ADC + loopback)
 //
-// Zero dead channels, zero ISHI-KAI-specific plumbing; internal channels use `chan<T, u32:0>`
-// cut-through wrappers (`stuff/xls_fifo_wrapper.v`) for single-cycle 1-stage pipelining.
+// Single flat 1-stage proc with zero dead channels and zero internal FIFO wrappers.
 
 #![feature(explicit_state_access)]
 
@@ -20,31 +18,32 @@ import bytebeat;
 import dac;
 import megabytebeat;
 
-// TT synth + output proc: applies Mode 5 preset override (`0x0a2a`) while preserving live ADC
-// updates in `AdcRamp<u32:4, false>`, steps `MegaBytebeatState<5, false>`, and drives Modes 0..7,
-// 2x R-2R DACs, `uo_s`, and `uio_s`.
-proc TtSynth {
-    adc_params_r: chan<u16> in,
+// Tiny Tapeout GF26c top-level proc: steps `AdcState<u32:4, false>`, applies Mode 5 preset
+// override (`0x0a2a`), steps `MegaBytebeatState<5, false>`, and drives Modes 0..7, 2x R-2R DACs,
+// `uo_s`, and `uio_s`.
+pub proc MegaBytebeatTT {
     en_r: chan<bool> in,
     step_r: chan<bool> in,
     step_mode_r: chan<bool> in,
     t_rst_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
     dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
     dac_ext_r: chan<u8> in,
     pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
     dac_s: chan<u1[2]> out,
     uo_s: chan<u8> out,
     uio_s: chan<u8> out,
+    adc: adc_ramp::AdcState<u32:4, false>,
     state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>,
 }
 
-impl TtSynth {
-    fn new(
-        adc_params_r: chan<u16> in,
+impl MegaBytebeatTT {
+    pub fn new(
         en_r: chan<bool> in,
         step_r: chan<bool> in,
         step_mode_r: chan<bool> in,
         t_rst_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
         dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
         dac_ext_r: chan<u8> in,
         pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
@@ -53,32 +52,37 @@ impl TtSynth {
         uio_s: chan<u8> out,
     ) -> Self {
         Self {
-            adc_params_r,
             en_r,
             step_r,
             step_mode_r,
             t_rst_r,
+            adc_in_r,
             dac_sel_r,
             dac_ext_r,
             pcm_s,
             dac_s,
             uo_s,
             uio_s,
+            adc: adc_ramp::AdcState<u32:4, false>::new(),
             state: megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>::new(),
         }
     }
 
     fn next(self) {
+        let adc = read(self.adc);
         let state = read(self.state);
 
-        let (tok_p, adc_params) = recv(join(), self.adc_params_r);
         let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
         let (tok_s, step_rising) = recv(join(), self.step_r);
         let (tok_m, step_mode) = recv(join(), self.step_mode_r);
         let (tok_r, t_rst) = recv(join(), self.t_rst_r);
         let (tok_d, dac_sel) = recv(join(), self.dac_sel_r);
         let (tok_x, dac_ext) = recv(join(), self.dac_ext_r);
-        let tok = join(tok_p, tok_e, tok_s, tok_m, tok_r, tok_d, tok_x);
+        let tok = join(tok_e, tok_a, tok_s, tok_m, tok_r, tok_d, tok_x);
+
+        let (next_adc, _, _, _) = adc.step(en, adc_in);
+        let adc_params = adc.packed_committed();
 
         let sel0 = dac_sel[0];
         let sel1 = dac_sel[1];
@@ -86,11 +90,9 @@ impl TtSynth {
             u3:5 => adc_ramp::DEFAULT_PARAMS_4B,
             _ => adc_params,
         };
-        let st = megabytebeat::SynthTick {
-            params: bytebeat::SynthParams::from_4b(params_eff),
-            grain_cmd: megabytebeat::GrainCmd::HOLD,
-        };
-        let (next_state, pcm) = state.step(st, step_rising, step_mode, t_rst);
+        let (next_state, pcm) = state.step(
+            bytebeat::broadcast_4b(params_eff), step_rising, step_mode, t_rst,
+            megabytebeat::GrainCmd::HOLD);
 
         let preset_track = if (sel1 as u32) < megabytebeat::N_TRACKS { sel1 } else { u3:0 };
         let adc_nibbles = u4[4]:[
@@ -134,46 +136,8 @@ impl TtSynth {
         send(tok, self.dac_s, dacs);
         send(tok, self.uo_s, uo_out);
         send(tok, self.uio_s, uio_out);
+        write(self.adc, next_adc);
         write(self.state, next_state);
-    }
-}
-
-pub proc MegaBytebeatTT {
-    en_r: chan<bool> in,
-    en_adc_s: chan<bool> out,
-    en_out_s: chan<bool> out,
-}
-
-impl MegaBytebeatTT {
-    pub fn new(
-        en_r: chan<bool> in,
-        step_r: chan<bool> in,
-        step_mode_r: chan<bool> in,
-        t_rst_r: chan<bool> in,
-        adc_in_r: chan<u4[4]> in,
-        dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
-        dac_ext_r: chan<u8> in,
-        pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
-        dac_s: chan<u1[2]> out,
-        uo_s: chan<u8> out,
-        uio_s: chan<u8> out,
-    ) -> Self {
-        let (en_adc_s, en_adc_r) = chan<bool, u32:0>("en_adc");
-        let (en_out_s, en_out_r) = chan<bool, u32:0>("en_out");
-        let (adc_params_s, adc_params_r) = chan<u16, u32:0>("adc_params");
-
-        adc_ramp::AdcRamp<u32:4, false>::new(en_adc_r, adc_in_r, adc_params_s).spawn();
-        TtSynth::new(
-            adc_params_r, en_out_r, step_r, step_mode_r, t_rst_r, dac_sel_r, dac_ext_r, pcm_s,
-            dac_s, uo_s, uio_s)
-            .spawn();
-        Self { en_r, en_adc_s, en_out_s }
-    }
-
-    fn next(self) {
-        let (tok, en) = recv(join(), self.en_r);
-        send(tok, self.en_adc_s, en);
-        send(tok, self.en_out_s, en);
     }
 }
 

@@ -527,117 +527,42 @@ def test_target_min_dffs_floors_and_sec_param_override(tmp_path: Path) -> None:
     assert res_sre.proven_outputs == 3
 
 
-def test_sanitize_xls_priority_sel_exhaustive_and_nonvacuous() -> None:
-    verilog_psel = """\
-module m;
+def test_elaborate_rtl_with_slang_lowers_priority_sel_and_cse_indexed_arrays(
+    tmp_path: Path,
+) -> None:
+    """Verify ``elaborate_rtl_with_slang`` lowers XLS priority_sel and wire-indexed reg arrays."""
+    rtl = tmp_path / "arr_cse.sv"
+    rtl.write_text(
+        """\
+module arr_cse(input wire clk, input wire [1:0] sel, input wire [7:0] d, output wire [7:0] y);
   function automatic [7:0] priority_sel_8b_2way (input reg [1:0] sel, input reg [7:0] case0, input reg [7:0] case1, input reg [7:0] default_value);
     begin
-      casez (sel)
-        2'b?1: begin
-          priority_sel_8b_2way = case0;
-        end
-        2'b10: begin
-          priority_sel_8b_2way = case1;
-        end
-        2'b00: begin
-          priority_sel_8b_2way = default_value;
-        end
-        default: begin
-          // Propagate X
-          priority_sel_8b_2way = 8'dx;
-        end
-      endcase
-    end
-  endfunction
-endmodule
-"""
-    clean_v, cnt_v = formal.sanitize_xls_priority_sel(verilog_psel)
-    assert cnt_v == 1
-    assert "8'dx" not in clean_v
-    assert "priority_sel_8b_2way = default_value;" in clean_v
-
-    sv_psel = """\
-module m;
-  function automatic [7:0] priority_sel_8b_3way (input reg [2:0] sel, input reg [7:0] case0, input reg [7:0] case1, input reg [7:0] case2, input reg [7:0] default_value);
-    begin
       unique casez (sel)
-        3'b??1: begin
-          priority_sel_8b_3way = case0;
-        end
-        3'b?10: begin
-          priority_sel_8b_3way = case1;
-        end
-        3'b100: begin
-          priority_sel_8b_3way = case2;
-        end
-        3'b000: begin
-          priority_sel_8b_3way = default_value;
-        end
-        default: begin
-          // Propagate X
-          priority_sel_8b_3way = 'X;
-        end
+        2'b?1: priority_sel_8b_2way = case0;
+        2'b10: priority_sel_8b_2way = case1;
+        2'b00: priority_sel_8b_2way = default_value;
+        default: priority_sel_8b_2way = 'X;
       endcase
     end
   endfunction
-endmodule
-"""
-    clean_sv, cnt_sv = formal.sanitize_xls_priority_sel(sv_psel)
-    assert cnt_sv == 1
-    assert "unique casez" not in clean_sv
-    assert "'X" not in clean_sv
-    assert "priority_sel_8b_3way = default_value;" in clean_sv
-
-    # Non-vacuity: missing 3'b100 leaves 2-state value 3'b100 uncovered -> MUST NOT rewrite!
-    incomplete_psel = sv_psel.replace(
-        "3'b100: begin\n          priority_sel_8b_3way = case2;\n        end\n        ", ""
-    )
-    untouched, cnt_bad = formal.sanitize_xls_priority_sel(incomplete_psel)
-    assert cnt_bad == 0
-    assert untouched == incomplete_psel
-
-
-def test_flatten_const_indexed_reg_arrays_and_guards() -> None:
-    const_indexed = """\
-module arr_ok(input wire clk, input wire [7:0] d, output wire [7:0] y);
-  reg [7:0] ____adc_4[0:3];
+  reg [7:0] ____pcm[0:3];
+  wire [1:0] idx_cse = 2'h2;
   always @(posedge clk) begin
-    ____adc_4[0] <= d;
-    ____adc_4[2'h1] <= ____adc_4[0];
-    ____adc_4[2'h2] <= ____adc_4[2'h1];
-    ____adc_4[2'h3] <= ____adc_4[2'h2];
+    ____pcm[0] <= d;
+    ____pcm[1] <= ____pcm[0];
+    ____pcm[idx_cse] <= ____pcm[1];
+    ____pcm[3] <= ____pcm[idx_cse];
   end
-  assign y = ____adc_4[2'h3];
+  assign y = priority_sel_8b_2way(sel, ____pcm[idx_cse], ____pcm[3], ____pcm[0]);
 endmodule
 """
-    flat, cnt = formal.flatten_const_indexed_reg_arrays(const_indexed)
-    assert cnt == 1
-    assert "reg [7:0] ____adc_4__0;" in flat
-    assert "reg [7:0] ____adc_4__3;" in flat
-    assert "____adc_4[2'h3]" not in flat
-    assert "assign y = ____adc_4__3;" in flat
-
-    # Dynamic index or whole-array assignment must NOT be flattened.
-    dynamic_indexed = """\
-module arr_dyn(input wire clk, input wire [1:0] idx, input wire [7:0] d, output wire [7:0] y);
-  reg [7:0] mem[0:3];
-  always @(posedge clk) mem[idx] <= d;
-  assign y = mem[0];
-endmodule
-"""
-    untouched_dyn, cnt_dyn = formal.flatten_const_indexed_reg_arrays(dynamic_indexed)
-    assert cnt_dyn == 0
-    assert untouched_dyn == dynamic_indexed
-
-    whole_array = """\
-module arr_whole(input wire clk, input wire [3:0] init_v[4]);
-  reg [3:0] vals[4];
-  always @(posedge clk) vals <= init_v;
-endmodule
-"""
-    untouched_whole, cnt_whole = formal.flatten_const_indexed_reg_arrays(whole_array)
-    assert cnt_whole == 0
-    assert untouched_whole == whole_array
+    )
+    staged = formal.elaborate_rtl_with_slang([rtl], "arr_cse", tmp_path / "arr_cse.slang.v")
+    assert len(staged) == 1
+    out_text = staged[0].read_text()
+    assert "unique casez" not in out_text
+    assert "priority_sel_8b_2way" not in out_text
+    assert "reg [7:0] ____pcm[0:3]" not in out_text
 
 
 def test_rtl_sec_xls_priority_sel_equiv_and_nonvacuous(tmp_path: Path) -> None:
@@ -693,6 +618,7 @@ endmodule
         gate_netlist=nl,
         reset_ports=[("reset", True)],
         reset_cycles=2,
+        slang_prep=True,
     )
     assert res_ok.equivalent is True
     assert res_ok.proven_outputs == 3
@@ -719,6 +645,7 @@ endmodule
         gate_netlist=bad_nl,
         reset_ports=[("reset", True)],
         reset_cycles=2,
+        slang_prep=True,
     )
     assert res_bad.equivalent is False
     assert res_bad.status == "DIFFERENT"
@@ -897,7 +824,7 @@ endmodule
         "endmodule\n"
     )
     with pytest.raises(ValueError, match="unsupported sequential primitives"):
-        formal.verify_rtl_sec([dffsr_rtl], "dffsr_ff", pdk, dff_aligned=True)
+        formal.verify_rtl_sec([dffsr_rtl], "dffsr_ff", pdk, slang_prep=False, dff_aligned=True)
 
 
 def test_cli_sec_dff_aligned_and_ir_equiv(tmp_path: Path) -> None:
