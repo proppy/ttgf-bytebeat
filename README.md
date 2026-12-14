@@ -93,13 +93,13 @@ $$$$$$$  |   $$ |       $$ |   $$$$$$$$\ $$$$$$$  |$$$$$$$$\ $$ |  $$ |  $$ |
 
 | Metric | Value |
 | --- | --- |
-| Die BBox | `0.0 0.0 960.0 960.0` (`0.5×1` macro, `5.0 V`) |
-| Stdcells / Utilization | `23742` (`52.6%`) |
+| Die BBox | `0.0 0.0 896.0 760.48` (`19-pad` drop-in macro, `5.0 V`) |
+| Stdcells / Utilization | `21333` (`65.0%`) |
 | Magic DRC / KLayout DRC | `0` / `0` |
 | KLayout XOR / Netgen LVS | `0` / `0` |
 | Antenna / Route DRC | `0` / `0` |
-| STA Setup WS / Hold WS | `78.64589913024015` ns / `0.15511259382633824` ns |
+| STA Setup WS / Hold WS | `68.84` ns / `0.30` ns |
 | Max Slew Violations (worst corner) | `0` (all corners clean) |
 | Max Cap Violations (worst corner) | `0` (all corners clean) |
-| Static IR Drop (calibrated VSRC) | VDD_BB: `22.73` mV worst / `3.93` mV avg; VSS: `21.17` mV worst / `4.17` mV avg |
-| On-Chip Decap (`fillcap_*`) | `185.2` pF (`fillcap_*`) |
+| Static IR Drop (calibrated VSRC) | VDD_BB: `20.87` mV worst / `2.42` mV avg; VSS: `19.02` mV worst / `2.62` mV avg |
+| On-Chip Decap (`fillcap_*`) | `89.2` pF (`fillcap_*`) |

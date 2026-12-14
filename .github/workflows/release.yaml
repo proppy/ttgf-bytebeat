@@ -30,7 +30,8 @@ jobs:
         run: |
           ISHIKAI_SHA=$(git log -n 1 --format=%H HEAD -- \
             ishikai/ adc/ dac/ bytebeat/ stuff/ conftest.py pyproject.toml \
-            .github/workflows/ishikai.yaml .github/actions/)
+            .github/workflows/ishikai.yaml .github/actions/ \
+            ':!ishikai/**/*.md')
           RUN_ID=$(gh run list \
             --repo "$GITHUB_REPOSITORY" \
             --workflow ishikai.yaml \
@@ -153,15 +154,17 @@ jobs:
           print()
           print(f"[`{tarball_name}`]({base_url}/{tarball_name})")
           print()
+          bbox = [float(v) for v in str(metrics.get("design__die__bbox", "0 0 896.0 760.48")).split()]
+          die_size = f"{bbox[2] - bbox[0]:.2f} × {bbox[3] - bbox[1]:.2f} µm"
           print("| Archive Path | Contents |")
           print("| --- | --- |")
-          print("| `final/gds/`, `final/lef/`, `final/def/` | Hardened `megabytebeat_macro` GDSII, LEF & DEF (`960 × 960 µm`, GF180MCU 5.0 V) |")
+          print(f"| `final/gds/`, `final/lef/`, `final/def/` | Hardened `megabytebeat_macro` GDSII, LEF & DEF (`{die_size}`, GF180MCU 5.0 V) |")
           print("| `final/lib/` | 9-corner Liberty timing views (`nom`/`min`/`max` × `tt`/`ff`/`ss`) |")
           print("| `final/nl/`, `final/pnl/`, `final/vh/` | Post-PnR gate-level Verilog netlists (signal, PG, blackbox header) |")
           print("| `final/spice/` | Post-PnR extracted SPICE netlist for top-level LVS |")
           print("| `final/spef/`, `final/sdf/` | 3-corner RC parasitics (SPEF) & 9-corner timing back-annotation (SDF) |")
           print("| `final/sdc/`, `final/metrics.{json,csv}` | Post-PnR timing constraints & LibreLane signoff metrics |")
-          print("| `macros/adc/`, `macros/dac/` | Hardened `sc_adc_ramp_1ch_{4,8}b` & `r2r_ladder_8bit` GDS/LEF/Lib/SPICE/LVS views |")
+          print("| `macros/adc/`, `macros/dac/` | Hardened `sc_adc_ramp_1ch_8b` & `r2r_ladder_8bit` GDS/LEF/Lib/SPICE/LVS views |")
           print("| `reports/` | LibreLane STA, calibrated VSRC IR-drop CSVs & Netgen LVS signoff reports |")
           print("| `src/` | XLS DSLX/IR/Verilog sources, `megabytebeat_macro.sv`, `input_sync.v` & macro stubs |")
           print("| `config.yaml`, `*.sdc`, `pdn_cfg.tcl`, `pin_order.cfg`, `vsrc_*.loc` | LibreLane config, PDN, pin order & calibrated VSRC probe points |")
