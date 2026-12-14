@@ -78,7 +78,7 @@ def _write_synthetic_2bank_spef(
     dac8_out_r: tuple[float, ...] = (11.0,),
     adc8_in_r: tuple[float, ...] = (10.5, 10.5, 10.5, 10.5, 10.5),
 ) -> Path:
-    """Write a synthetic IEEE 1481 SPEF containing 1x 8b DAC (`ua[4]`) + 5x 8b ADC (`ua[0..3,5]`)."""
+    """Write a synthetic IEEE 1481 SPEF containing 1x 8b DAC (`ua[5]`) + 5x 8b ADC (`ua[0..4]`)."""
     lines = [
         '*SPEF "IEEE 1481-1998"',
         '*DESIGN "megabytebeat_macro"',
@@ -102,12 +102,12 @@ def _write_synthetic_2bank_spef(
             ]
         )
 
-    adc8_nets = ("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
+    adc8_nets = ("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[4]")
     for ch, net in enumerate(adc8_nets):
         _add_net(net, adc8_in_r[ch], 0.15)
 
     for ch, r_ohm in enumerate(dac8_out_r):
-        _add_net("ua[4]" if ch == 0 else f"ua[{4 + ch}]", r_ohm, 0.18)
+        _add_net("ua[5]" if ch == 0 else f"ua[{5 + ch}]", r_ohm, 0.18)
         pfx = f"u_megabytebeat.dac8_{ch}_inst"
         _add_net(f"{pfx}.term_drv", 5.5, 0.07)
         for b in range(8):
@@ -261,21 +261,21 @@ def test_grain_and_track_ctrl_north_pins_sdc_and_sync_contract() -> None:
 
 
 def test_spef_2bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
-    """Verify 5x 8b ADC (`ua[0..3,5]`) and 1x 8b DAC (`ua[4]`) SPEF checkers isolate faults."""
+    """Verify 5x 8b ADC (`ua[0..4]`) and 1x 8b DAC (`ua[5]`) SPEF checkers isolate faults."""
     good = _write_synthetic_2bank_spef(tmp_path / "good.spef")
-    assert dac.check_dac_parasitics(good, channels=1, out_nets=("ua[4]",)).ok
+    assert dac.check_dac_parasitics(good, channels=1, out_nets=("ua[5]",)).ok
     assert adc.check_adc_parasitics(
-        good, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
+        good, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[4]")
     ).ok
 
     bad = _write_synthetic_2bank_spef(
         tmp_path / "bad_adc8_in.spef", adc8_in_r=(10.5, 10.5, 10.5, 10.5, 250.0)
     )
     adc8_res = adc.check_adc_parasitics(
-        bad, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
+        bad, channels=5, bits=8, in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[4]")
     )
-    assert not adc8_res.ok and any("ua[5]" in v for v in adc8_res.violations)
-    assert dac.check_dac_parasitics(bad, channels=1, out_nets=("ua[4]",)).ok
+    assert not adc8_res.ok and any("ua[4]" in v for v in adc8_res.violations)
+    assert dac.check_dac_parasitics(bad, channels=1, out_nets=("ua[5]",)).ok
 
 
 def test_chip_ishikai_6macro_south_placement_invariants(tmp_path: Path) -> None:
@@ -324,7 +324,9 @@ def test_chip_ishikai_6macro_south_placement_invariants(tmp_path: Path) -> None:
             x, y = info["location"]
             assert core_x0 <= x and x + w <= core_x1, f"{path} out of X bounds"
             assert core_y0 <= y and y + h <= core_y1, f"{path} out of Y bounds"
-            assert info["orientation"] in ("N", "FN"), f"{path} unexpected orientation"
+            assert info["orientation"] == "N", (
+                f"{path} unexpected orientation {info['orientation']}"
+            )
             assert y < 200.0, f"South-bay macro {path} unexpectedly high: y={y}"
             boxes.append((path, x, y, x + w, y + h))
     assert len({y for _, _, y, _, _ in boxes}) == 1, (
@@ -382,7 +384,7 @@ def test_chip_ishikai_6macro_south_placement_invariants(tmp_path: Path) -> None:
 def test_cosim_spef_fail_closed_and_default_out_nets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify `test_ishikai_ngspice` defaults DAC net to `ua[4]` and handles `SPEF_FILE` fail-closed."""
+    """Verify `test_ishikai_ngspice` defaults DAC net to `ua[5]` and handles `SPEF_FILE` fail-closed."""
     from ishikai import test_ishikai_ngspice as _cosim
 
     stub_dir = tmp_path / "stubs"
@@ -420,13 +422,13 @@ def test_cosim_spef_fail_closed_and_default_out_nets(
     with pytest.raises(FileNotFoundError, match="missing.spef"):
         _cosim._prepare_cosim_dir(tmp_path / "w_missing", div10=False)
 
-    # Bad ua[4] routing R must fail closed with COSIM_OUT_NETS unset.
+    # Bad ua[5] routing R must fail closed with COSIM_OUT_NETS unset.
     bad_spef = _write_synthetic_2bank_spef(
         tmp_path / "bad_dac.spef",
         dac8_out_r=(500.0,),
     )
     monkeypatch.setenv("SPEF_FILE", str(bad_spef))
-    with pytest.raises(AssertionError, match=r"ua\[4\]"):
+    with pytest.raises(AssertionError, match=r"ua\[5\]"):
         _cosim._prepare_cosim_dir(tmp_path / "w_bad", div10=False)
 
 

@@ -3,8 +3,8 @@
 #
 # Timing constraints for ISHI-KAI 5.0 V VDD_BB 19-pad `megabytebeat_macro`
 # (8.000 MHz external clk, /25 clock-gated via u_icg_adc to 320.000 kHz gclk_adc -> 1.250 kHz
-#  5x 8-bit ADC refresh on ua[3:0] & ua[5]; /250 clock-gated via u_icg to 32.000 kHz gclk ->
-#  /4 = 8000.000 Hz exact 1x DAC audio on ua[4], 24 tracks, track_up/down, grain_up/down,
+#  5x 8-bit ADC refresh on ua[4:0]; /250 clock-gated via u_icg to 32.000 kHz gclk ->
+#  /4 = 8000.000 Hz exact 1x DAC audio on ua[5], 24 tracks, track_up/down, grain_up/down,
 #  adc_en, needle_en).
 # Excludes passive analog inout ports `ua[5:0]` from digital delay/load/driving-cell checks.
 # Keeps u_clk_div, rst_n_s0/s1, ena_s0/s1, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on

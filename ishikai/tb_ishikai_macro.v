@@ -1,8 +1,8 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Thin TB wrapper so `ua[3:0]` (4x 8b CV ADC) and `ua[5]` (1V/Oct Track Needle ADC) are driven
-// cleanly without contending on `ua[4]` (1x 8b audio DAC out).
+// Thin TB wrapper so `ua[4:0]` (4x 8b CV ADC + 1V/Oct Track Needle ADC on `ua[4]`) are driven
+// cleanly without contending on `ua[5]` (1x 8b audio DAC out).
 
 `default_nettype none
 `timescale 1ns / 1ps
@@ -25,8 +25,7 @@ module ishikai_macro_tb (
     output wire       vss_lo_s
 );
     wire [5:0] ua;
-    assign ua[3:0] = ua_in[3:0];
-    assign ua[5]   = ua_in[4];
+    assign ua[4:0] = ua_in[4:0];
 `ifdef USE_POWER_PINS
     wire VDD_BB = 1'b1;
     wire VSS    = 1'b0;
@@ -53,7 +52,7 @@ module ishikai_macro_tb (
         .vdd_bb_hi_s(vdd_bb_hi_s),
         .vss_lo_s   (vss_lo_s)
     );
-    wire _unused = &{ua[4], 1'b0};
+    wire _unused = &{ua[5], 1'b0};
 
 `ifdef SDF_ANNOTATE
     // SDF file existence and `(DELAYFILE` header are validated by `stuff/runner.py` before launch.

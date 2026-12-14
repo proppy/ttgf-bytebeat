@@ -31,7 +31,7 @@ V_TRACK_UP track_up_core 0 0.0
 V_TRACK_DOWN track_down_core 0 0.0
 V_BPM bpm_core 0 0.0
 
-* 3) Five Eurorack 0..5V 8-bit CV Inputs (`ua[3:0]` = a..d, `ua[5]` = 1V/Oct Track Needle):
+* 3) Five Eurorack 0..5V 8-bit CV Inputs (`ua[3:0]` = a..d, `ua[4]` = 1V/Oct Track Needle):
 *    - Held 0 V during reset (0..22us) so standby Idd < 5 uA (no aoi21_1 mid-rail crowbar)
 *    - Sweep 1 (~86..886us): CV = [4.12V (~218), 0.81V (~49), 0.81V (~49), 2.55V (~138)],
 *      Needle = 2.023V (~111 -> semitone 26 % 24 = Track 2 untitleddroid -> DAC = 255)
@@ -62,7 +62,7 @@ XADC8_2 vdd_core vss_core a_adc8_step_cv_7 a_adc8_step_cv_6 a_adc8_step_cv_5 a_a
 XADC8_3 vdd_core vss_core a_adc8_step_cv_7 a_adc8_step_cv_6 a_adc8_step_cv_5 a_adc8_step_cv_4 a_adc8_step_cv_3 a_adc8_step_cv_2 a_adc8_step_cv_1 a_adc8_step_cv_0 pad_adc8_3 cmp8_a_3 sc_adc_ramp_1ch_8b_ch3
 XADC8_4 vdd_core vss_core a_adc8_step_needle_7 a_adc8_step_needle_6 a_adc8_step_needle_5 a_adc8_step_needle_4 a_adc8_step_needle_3 a_adc8_step_needle_2 a_adc8_step_needle_1 a_adc8_step_needle_0 pad_adc8_4 cmp8_a_4 sc_adc_ramp_1ch_8b_ch4
 
-* 4) 1x South Audio DAC (`ua[4]`) + Doepfer A-100 Eurorack cable load (1k -> 220pF || 100k)
+* 4) 1x South Audio DAC (`ua[5]`) + Doepfer A-100 Eurorack cable load (1k -> 220pF || 100k)
 XPAD_DAC0 pad_dac_0 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 XDAC0 vdd_core vss_core a_dac_d_0_7 a_dac_d_0_6 a_dac_d_0_5 a_dac_d_0_4 a_dac_d_0_3 a_dac_d_0_2 a_dac_d_0_1 a_dac_d_0_0 pad_dac_0 sc_r2r_dac_8bit_ch0
 

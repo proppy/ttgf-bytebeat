@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Hardened mixed-signal 19-pad macro wrapper around XLS `megabytebeat` (`MegaBytebeatIshikai`:
-// 4x 8-bit CV ramp ADC on ua[3:0] + 1x 8-bit R-2R audio DAC on ua[4] + 1x 8-bit 1V/Oct Track
-// Needle ramp ADC on ua[5], 24-track bytebeat anthology, `track_up`/`track_down`, `grain_up`/
+// 4x 8-bit CV ramp ADC on ua[3:0] + 1x 8-bit 1V/Oct Track Needle ramp ADC on ua[4] + 1x 8-bit
+// R-2R audio DAC on ua[5], 24-track bytebeat anthology, `track_up`/`track_down`, `grain_up`/
 // `grain_down`, `step_in`/`step_mode`/`t_reset`, `adc_en`, `needle_en`) in a dedicated VDD_BB
 // power domain (shared VSS), clocked externally at 8.000 MHz (divided /25 via u_icg_adc to
 // 320.000 kHz gclk_adc -> 1.250 kHz 8-bit ADC refresh, and /250 via u_icg to 32.000 kHz gclk ->
@@ -15,9 +15,9 @@
 //   * While `ena == 0` and `rst_n == 1`, `u_clk_div` is held at 0 and the integrated clock gates
 //     shut off `gclk` and `gclk_adc` completely (zero dynamic switching during GNSS operation)
 //     while `analog_en == 0` combinationally clamps all 5 ADC ladders and the audio DAC to 0 V (< 2 nA/ch).
-//   * Independent per-bank ADC clamping (`adc_en` gates `ua[3:0]`; `needle_en` gates `ua[5]`):
+//   * Independent per-bank ADC clamping (`adc_en` gates `ua[3:0]`; `needle_en` gates `ua[4]`):
 //     when `adc_en == 0` (pull-down default), `ua[3:0]` clamp to 0 V and all 24 tracks play their
-//     canonical `DEFAULT_PARAMS_24`; when `needle_en == 0` (pull-down default), `ua[5]` clamps to
+//     canonical `DEFAULT_PARAMS_24`; when `needle_en == 0` (pull-down default), `ua[4]` clamps to
 //     0 V and `track_up`/`track_down` step through all 24 tracks with zero external op-amp buffers.
 //   * On a 1 -> 0 transition of `ena`, `ena_q` keeps `gclk` and `gclk_adc` alive for 1 cycle so the
 //     synchronous reset inside XLS `megabytebeat` and `adc_ramp_8b` clears all FFs cleanly.
@@ -162,7 +162,7 @@ module megabytebeat_macro (
     // 2-FF CDC synchronizers (`input_sync`, clocked on `gclk` = 32.000 kHz, tick_en=1) for all 9
     // async Eurorack inputs (zero dynamic switching when `ena == 0`):
     //   - adc_en:        static level (`0` = canonical DEFAULT_PARAMS_24 & ua[3:0] clamped, `1` = live 8b CV)
-    //   - needle_en:     static level (`0` = ua[5] clamped, `1` = 1V/Oct Track Needle transpose active)
+    //   - needle_en:     static level (`0` = ua[4] clamped, `1` = 1V/Oct Track Needle transpose active)
     //   - track_up/down: `sync_edge` wrapping `base_track` (0..23, `SUPPRESS_RESET_EDGE=1`);
     //                    both high (`track_up_lvl & track_down_lvl`) snaps immediately to Track 0
     //   - step_in:       `sync_edge` single-tick rising pulse (`SUPPRESS_RESET_EDGE=1`)
@@ -272,9 +272,9 @@ module megabytebeat_macro (
 
     // Standalone 5x 8-bit ramp ADC controller on clock-gated 320.000 kHz gclk_adc (8.000 MHz / 25):
     //   - ch[3:0] -> ua[3:0] (4x 8-bit CV params a,b,c,d; clamped to 0 V whenever !analog_en || !adc_en_sync)
-    //   - ch[4]   -> ua[5]   (5th 8-bit 1V/Oct Track Needle; clamped to 0 V whenever !analog_en || !needle_en_sync)
+    //   - ch[4]   -> ua[4]   (5th 8-bit 1V/Oct Track Needle; clamped to 0 V whenever !analog_en || !needle_en_sync)
     wire [4:0]  adc8_ch_en      = analog_en ? {needle_en_sync, {4{adc_en_sync}}} : 5'b00000;
-    wire [39:0] adc8b_in_packed = {7'b0, ua[5], 7'b0, ua[3], 7'b0, ua[2], 7'b0, ua[1], 7'b0, ua[0]};
+    wire [39:0] adc8b_in_packed = {7'b0, ua[4], 7'b0, ua[3], 7'b0, ua[2], 7'b0, ua[1], 7'b0, ua[0]};
     wire        adc8_en_rdy;
     wire        adc8_in_rdy;
     wire [39:0] params_8b;
@@ -297,7 +297,7 @@ module megabytebeat_macro (
     // Fused XLS core runs 1:1 on clock-gated 32.000 kHz gclk (8.000 MHz / 250):
     //   - Consumes registered 5x 8-bit ADC parameters (`params_8b`) from synchronous 320 kHz domain
     //   - 24-track bytebeat synth advances every 4 ticks -> 32.000 kHz / 4 = 8000.000 Hz exact audio
-    //   - Drives 1x 8-bit poly R-2R DAC on ua[4]
+    //   - Drives 1x 8-bit poly R-2R DAC on ua[5]
     wire [7:0] pcm_out;
     wire       pcm_vld;
     wire       dac_vld;
@@ -344,7 +344,7 @@ module megabytebeat_macro (
         ._pcm_s          (pcm_out),
         ._pcm_s_vld      (pcm_vld),
         ._pcm_s_rdy      (1'b1),
-        ._dac_s          (ua[4]),
+        ._dac_s          (ua[5]),
         ._dac_s_vld      (dac_vld),
         ._dac_s_rdy      (1'b1)
     );

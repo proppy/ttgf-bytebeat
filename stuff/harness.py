@@ -53,7 +53,7 @@ class TopDutAdapter:
             self.adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=self.vdd)
             self.adc8 = None
         else:
-            # 19-pad ISHI-KAI: 5x 8-bit ramp ADCs (ch 0..3 = ua[0..3] CV, ch 4 = ua[5] 1V/Oct needle)
+            # 19-pad ISHI-KAI: 5x 8-bit ramp ADCs (ch 0..3 = ua[0..3] CV, ch 4 = ua[4] 1V/Oct needle)
             self.adc = R2RAdcModel(
                 dut, drive_handle=dut.ua_in, expected_channels=5, vdd=self.vdd, bits=8
             )
@@ -499,7 +499,7 @@ async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | No
         await RisingEdge(core_clk)
         return tracks, uo_byte
 
-    # ISHI-KAI 19-pad: single audio DAC (`ua[4]`) outputs the active selected track.
+    # ISHI-KAI 19-pad: single audio DAC (`ua[5]`) outputs the active selected track.
     await Timer(500, unit="ns")
     sample = adapter.dac.codes()[0]
     for _ in range(SAMPLE_TICKS):

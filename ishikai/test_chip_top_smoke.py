@@ -675,13 +675,13 @@ library (megabytebeat_macro) {
         encoding="utf-8",
     )
 
-    adc8_ua = (0, 1, 2, 3, 5)
+    adc8_ua = (0, 1, 2, 3, 4)
     x_calls = [
         *(
             f"XADC8_{i} VDD_BB VSS s7 s6 s5 s4 s3 s2 s1 s0 ua[{ua_i}] c8_{i} sc_adc_ramp_1ch_8b"
             for i, ua_i in enumerate(adc8_ua)
         ),
-        "XDAC_0 VSS d7 d6 d5 d4 d3 d2 d1 d0 ua[4] r2r_ladder_8bit",
+        "XDAC_0 VSS d7 d6 d5 d4 d3 d2 d1 d0 ua[5] r2r_ladder_8bit",
     ]
     (final_dir / "spice/megabytebeat_macro.spice").write_text(
         "\n".join(

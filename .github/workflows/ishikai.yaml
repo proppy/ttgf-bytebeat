@@ -147,8 +147,8 @@ jobs:
           COSIM_ADC8_RTL: gen/ishikai/adc_ramp_8b.v
           COSIM_CLK_DIV_RTL: gen/ishikai/clk_div.v
           SPEF_FILE: "0"
-          COSIM_OUT_NETS: ua[4]
-          COSIM_ADC8_IN_NETS: ua[0],ua[1],ua[2],ua[3],ua[5]
+          COSIM_OUT_NETS: ua[5]
+          COSIM_ADC8_IN_NETS: ua[0],ua[1],ua[2],ua[3],ua[4]
         run: |
           uv run pytest ishikai/test_ishikai_ngspice.py \
             --junitxml=gen/results_ishikai_ngspice_prepnr.xml \
@@ -174,8 +174,8 @@ jobs:
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          uv run python -m adc --bits 8 --check-spef ishikai/final/spef --channels 5 --in-nets ua[0],ua[1],ua[2],ua[3],ua[5]
-          uv run python -m dac --check-spef ishikai/final/spef --channels 1 --out-nets ua[4]
+          uv run python -m adc --bits 8 --check-spef ishikai/final/spef --channels 5 --in-nets ua[0],ua[1],ua[2],ua[3],ua[4]
+          uv run python -m dac --check-spef ishikai/final/spef --channels 1 --out-nets ua[5]
 
       - name: Formal equivalence check (Kepler Formal post-PnR LEC & clk_div/input_sync/adc_ramp_8b RTL-to-Gate SEC)
         env:
@@ -478,8 +478,8 @@ jobs:
           COSIM_ADC8_RTL: gen/ishikai/adc_ramp_8b.v
           COSIM_CLK_DIV_RTL: gen/ishikai/clk_div.v
           SPEF_FILE: ishikai/final/spef
-          COSIM_OUT_NETS: ua[4]
-          COSIM_ADC8_IN_NETS: ua[0],ua[1],ua[2],ua[3],ua[5]
+          COSIM_OUT_NETS: ua[5]
+          COSIM_ADC8_IN_NETS: ua[0],ua[1],ua[2],ua[3],ua[4]
         run: |
           uv run pytest ishikai/test_ishikai_ngspice.py \
             --junitxml=gen/results_ishikai_ngspice.xml \
