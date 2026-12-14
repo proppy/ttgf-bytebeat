@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "ishikai/**"
+      - "!ishikai/**/*.md"
       - "adc/**"
       - "dac/**"
       - "bytebeat/**"

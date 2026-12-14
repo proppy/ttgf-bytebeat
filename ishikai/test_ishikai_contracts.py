@@ -1249,6 +1249,11 @@ def test_ishikai_and_release_workflow_render_wiring() -> None:
     ):
         assert artifact in release_text
     assert "release/SHA256SUMS.txt" not in release_text
+    assert "960 × 960" not in release_text
+    assert "sc_adc_ramp_1ch_{4,8}b" not in release_text
+    assert "sc_adc_ramp_1ch_8b" in release_text
+    assert "!ishikai/**/*.md" in ishikai_wf[True]["push"]["paths"]
+    assert ":!ishikai/**/*.md" in release_text
     from ishikai.wav import parse_readme_liner_notes
 
     banner, liner_meta = parse_readme_liner_notes(REPO_ROOT / "README.md")
