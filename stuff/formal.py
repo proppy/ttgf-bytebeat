@@ -97,8 +97,8 @@ TARGETS: dict[str, TargetSpec] = {
     "ishikai": TargetSpec(
         name="ishikai",
         top_module="megabytebeat_macro",
-        ua_in_bits=(0, 1, 2, 3, 5),
-        ua_out_bits=(4,),
+        ua_in_bits=(0, 1, 2, 3, 4),
+        ua_out_bits=(5,),
         expected_boundaries=6,
         min_dffs=180,
         pdk_lib_name="gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",

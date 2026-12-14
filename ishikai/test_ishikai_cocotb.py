@@ -7,8 +7,8 @@ Covers ISHI-KAI macro-only architectural features:
   - `/25` + `/250` `clk_div` + `u_icg`/`u_icg_adc` zero-toggling when disabled, exact half-phase
     stagger when enabled, and single flush pulse + synchronous `input_sync`/core clear on `ena 1 -> 0`
   - Wrapping `track_up`/`track_down` (`0..23`) + chord reset, `dmm_staircase` grain stepping, and
-    1V/Oct quantized Track Needle (`ua[5]`, `needle_en`) transpose + wrap mod 24
-  - Independent `adc_en` (`ua[3:0]`) & `needle_en` (`ua[5]`) clamping and 8-bit CV modulation
+    1V/Oct quantized Track Needle (`ua[4]`, `needle_en`) transpose + wrap mod 24
+  - Independent `adc_en` (`ua[3:0]`) & `needle_en` (`ua[4]`) clamping and 8-bit CV modulation
   - Variable grain-size control (`grain_up`/`grain_down`, 64..1792 samples, both-HIGH chord reset)
   - 5-channel 8-bit ramp ADC 1-LSB digital hysteresis (CV + 1V/Oct track needle boundary anti-chatter)
 """

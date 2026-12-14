@@ -4,14 +4,14 @@
 // ISHI-KAI 5.0 V VDD_BB 19-pad TFoM Eurorack specialization (`MegaBytebeatIshikai`):
 //   - Consumes registered 5x 8-bit ADC parameters (`params_8b_r: u40` from `AdcRamp8b` on `gclk_adc`):
 //       * `params_8b[31:0]`  (`ua[3:0]`): 4x 8-bit CV parameters (`a, b, c, d`), active when `adc_en_r`
-//       * `params_8b[39:32]` (`ua[5]`):   5th 8-bit 1V/Oct Track Needle CV, active when `needle_en_r`
+//       * `params_8b[39:32]` (`ua[4]`):   5th 8-bit 1V/Oct Track Needle CV, active when `needle_en_r`
 //   - Track addressing (`0..23`, 24-track anthology):
 //       * `track_cmd_r` (`TrackCmd`: HOLD / UP / DOWN / RESET) updates `base_track: u5` (mod 24)
 //       * When `needle_en_r == true`, centered 1V/Oct semitone quantization
 //         `((needle_8b * 60) + 128) >> 8` (`83.33 mV/semitone`, `C0..B1 = 0..23`, wrapping mod 24)
 //         adds a transpose offset: `active_track = (base_track + needle_track) mod 24`.
 //   - Variable-grain transport (`megabytebeat::advance_grain`), `/4` 8.000 kHz sample strobe,
-//     single registered 8-bit audio sample (`pcm: u8`) driving 1x 8-bit poly R-2R DAC (`ua[4]`).
+//     single registered 8-bit audio sample (`pcm: u8`) driving 1x 8-bit poly R-2R DAC (`ua[5]`).
 //
 // Single flat 1-stage proc (61 FFs) with zero internal FIFO wrappers.
 
@@ -63,7 +63,7 @@ pub fn mod24_u6(x: u6) -> u5 {
 }
 
 // Resolve active track (`0..23`):
-//   - `needle_en == false`: digital `base_track` only (`ua[5]` ADC clamped to 0 V)
+//   - `needle_en == false`: digital `base_track` only (`ua[4]` ADC clamped to 0 V)
 //   - `needle_en == true`:  1V/Oct quantized needle added as transpose offset modulo 24
 pub fn resolve_track(base: u5, needle_en: bool, needle_8b: u8) -> u5 {
     if needle_en {
@@ -152,7 +152,7 @@ impl IshikaiState {
 // ISHI-KAI 5.0 V 19-pad top-level proc (32.000 kHz `gclk`):
 // consumes registered 5x 8-bit ADC parameters (`params_8b_r: u40`), updates `base_track` and
 // variable-grain transport, resolves the active 24-track voice (with optional 1V/Oct Track Needle
-// transpose), latches `pcm: u8` at 8.000 kHz, and drives 1x 8-bit R-2R DAC (`ua[4]`).
+// transpose), latches `pcm: u8` at 8.000 kHz, and drives 1x 8-bit R-2R DAC (`ua[5]`).
 pub proc MegaBytebeatIshikai {
     en_r: chan<bool> in,
     step_r: chan<bool> in,

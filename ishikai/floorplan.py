@@ -18,10 +18,10 @@ ISHIKAI_DIR = Path(__file__).resolve().parent
 
 # Explicit channel-to-ua[k] mapping for the 19-pad TFoM pinout:
 # - ua[0..3]: 4x 8-bit CV ramp ADCs (ch 0..3 -> a, b, c, d)
-# - ua[4]:    1x 8-bit R-2R audio DAC
-# - ua[5]:    5th 8-bit ramp ADC (ch 4 -> 1V/Oct quantized track needle)
-ISHIKAI_DAC_UA_INDICES: tuple[int, ...] = (4,)
-ISHIKAI_ADC8_UA_INDICES: tuple[int, ...] = (0, 1, 2, 3, 5)
+# - ua[4]:    5th 8-bit ramp ADC (ch 4 -> 1V/Oct quantized track needle)
+# - ua[5]:    1x 8-bit R-2R audio DAC (outer South-West corner, all 6 South macros in N orientation)
+ISHIKAI_DAC_UA_INDICES: tuple[int, ...] = (5,)
+ISHIKAI_ADC8_UA_INDICES: tuple[int, ...] = (0, 1, 2, 3, 4)
 
 _PDN_PROFILE: dict[str, float] = {
     "vdd_v": 5.0,
@@ -276,9 +276,10 @@ def _plan_south_staggered_macros(
 
     On the 896.00 um ISHI-KAI 19-pad TFoM die (`usable core width = 833.28 um >= 731.92 um`
     minimum for 5x `sc_adc_ramp_1ch_8b` + 1x `r2r_ladder_8bit`), all 6 macros align on a single
-    South row (`y = 47.04 um`): `ua[5]` (Needle ADC, FN), `ua[4]` (Audio DAC, N), and `ua[3..0]`
-    (4x CV ADCs, N) directly above their respective `ua[5..0]` pins. On narrower dies where 1 row
-    cannot fit, falls back to 2 staggered rows (Row 0: 4 macros, Row 1: 2 corridor ADCs).
+    South row (`y = 47.04 um`) in uniform `N` orientation: `ua[5]` (Audio DAC, outer South-West),
+    `ua[4]` (Needle ADC), and `ua[3..0]` (4x CV ADCs) directly above their respective `ua[5..0]`
+    pins. On narrower dies where 1 row cannot fit, falls back to 2 staggered rows (Row 0: 4 macros,
+    Row 1: 2 corridor ADCs).
     """
     ltr_specs = sorted(specs, key=lambda s: ua_pins[s.ua_idx][1])
     row0_y = chip.snap_up(row_y0 + 4 * gf180.ROW_H, 2 * gf180.ROW_H)  # 47.04

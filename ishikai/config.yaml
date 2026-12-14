@@ -39,8 +39,8 @@ FP_PIN_ORDER_CFG: dir::pin_order.cfg
 FP_MACRO_HORIZONTAL_HALO: 4.8
 FP_MACRO_VERTICAL_HALO: 4.0
 
-# 5x 8-bit self-contained ramp ADC macros (ua[0..3] CV + ua[5] 1V/Oct track needle)
-# + 1x passive R-2R DAC ladder (ua[4] audio out) along South edge
+# 5x 8-bit self-contained ramp ADC macros (ua[0..3] CV + ua[4] 1V/Oct track needle)
+# + 1x passive R-2R DAC ladder (ua[5] audio out) along South edge in uniform N orientation
 MACROS:
   sc_adc_ramp_1ch_8b:
     gds:

@@ -350,12 +350,12 @@ def _prepare_cosim_dir(work_dir: Path, *, div10: bool = True) -> tuple[str, str,
     cv_r_src = float(os.environ.get("COSIM_CV_R_SRC", "100.0"))
     prefer_pex = os.environ.get("COSIM_NO_PEX", "").strip().lower() not in ("1", "true", "yes")
     raw_nets = os.environ.get("COSIM_OUT_NETS", "").strip()
-    out_nets = [n.strip() for n in raw_nets.split(",") if n.strip()] if raw_nets else ["ua[4]"]
+    out_nets = [n.strip() for n in raw_nets.split(",") if n.strip()] if raw_nets else ["ua[5]"]
     raw_adc8_nets = os.environ.get("COSIM_ADC8_IN_NETS", "").strip()
     adc8_in_nets = (
         tuple(n.strip() for n in raw_adc8_nets.split(",") if n.strip())
         if raw_adc8_nets
-        else ("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[5]")
+        else ("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[4]")
     )
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -611,7 +611,7 @@ def test_eurorack_esd_clamp_and_schmitt_hysteresis(cosim_run_padring: CosimRun):
 
 
 def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
-    """Verify South Eurorack audio DAC (`ua[4]`) matches `eval_ishikai_track` within < 1.0 LSB."""
+    """Verify South Eurorack audio DAC (`ua[5]`) matches `eval_ishikai_track` within < 1.0 LSB."""
     tick_times_us = cosim_run.sample_tick_times_us()
     assert len(tick_times_us) >= 14, f"Expected >=14 sample_tick pulses, got {len(tick_times_us)}"
 

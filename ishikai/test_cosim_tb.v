@@ -4,7 +4,7 @@
 // Thin Verilator d_cosim testbench wrapper around the 19-pad ISHI-KAI macro
 // (`ishikai/megabytebeat_macro.sv`) for closed-loop Eurorack SPICE co-simulation
 // (`ishikai/test_cosim.spice`, `test_cosim_clkdiv.spice`, `test_cosim_xpad_clk.spice`).
-// Feeds the 5x 8-bit SPICE ADC comparators into `ua[3:0]` (CV a..d) and `ua[5]`
+// Feeds the 5x 8-bit SPICE ADC comparators into `ua[3:0]` (CV a..d) and `ua[4]`
 // (1V/Oct Track Needle), taps the real XLS ramp steps (`adc8_step_cv`, `adc8_step_needle`)
 // and 1x 8-bit DAC code (`dac_d_0`) out to SPICE, and exposes passive probes for pytest.
 
@@ -38,11 +38,10 @@ module test_cosim_tb (
 );
     // Instantiate the real 5x 8b ADC + 1x 8b DAC 19-pad ISHI-KAI macro
     // (`ishikai/megabytebeat_macro.sv`), driving SPICE comparator outputs onto
-    // `ua[3:0]` (CV a..d) and `ua[5]` (1V/Oct Track Needle).
+    // `ua[3:0]` (CV a..d) and `ua[4]` (1V/Oct Track Needle).
     wire [5:0] ua;
     wire       vdd_bb_hi_s, vss_lo_s;
-    assign ua[3:0] = {cmp8_3, cmp8_2, cmp8_1, cmp8_0};
-    assign ua[5]   = cmp8_4;
+    assign ua[4:0] = {cmp8_4, cmp8_3, cmp8_2, cmp8_1, cmp8_0};
 
     megabytebeat_macro u_dut (
         .clk        (clk),
@@ -61,7 +60,7 @@ module test_cosim_tb (
         .vdd_bb_hi_s(vdd_bb_hi_s),
         .vss_lo_s   (vss_lo_s)
     );
-    wire _unused_macro = &{ua[4], vdd_bb_hi_s, vss_lo_s, 1'b0};
+    wire _unused_macro = &{ua[5], vdd_bb_hi_s, vss_lo_s, 1'b0};
 
     // Tap the real XLS 8-bit ramp-ADC steps and South DAC `.d` port directly
     // (instance paths auto-discovered by test_ishikai_ngspice.py via stuff/chip.py).
