@@ -507,8 +507,91 @@ def test_stage_bundle_xr_spice_gds_audit_and_forbid_gate(tmp_path: Path) -> None
         )
 
 
-def test_lvs_check_pnl_to_spice_and_strip_stubs() -> None:
-    """Verify deterministic 1:1 `.pnl.v` -> SPICE translation and empty subckt stripping."""
+def test_stage_bundle_forbid_excludes_runs_only(tmp_path: Path) -> None:
+    """Verify `gen/chipathon/runs/` is excluded while `gen/chipathon/*`, `chipathon/`, `final/`, and `bundle/` are audited."""
+    fake_repo, final_dir, cfg_path, _ = _build_synthetic_bundle_inputs(tmp_path / "base")
+    forbid_tok = "bb" + "_"
+    schema_key = "CELL_" + "BB" + "_VERILOG_MODELS"
+
+    # LibreLane internal step config.json under gen/chipathon/runs/ MUST be excluded
+    run_cfg = fake_repo / "gen/chipathon/runs/RUN_2026-12-16_17-24-06/01-verilator-lint/config.json"
+    run_cfg.parent.mkdir(parents=True, exist_ok=True)
+    run_cfg.write_text(json.dumps({schema_key: None}, indent=2) + "\n", encoding="utf-8")
+
+    # Place final_dir & out_dir inside chipathon/ (matching real CI layout)
+    ci_final = fake_repo / "chipathon/final"
+    shutil.copytree(final_dir, ci_final)
+    ci_bundle = fake_repo / "chipathon/bundle"
+
+    metrics = stage_bundle.stage_bundle(
+        fake_repo,
+        ci_final,
+        ci_bundle,
+        config_path=cfg_path,
+        forbid_patterns=(forbid_tok,),
+    )
+    assert metrics["chipathon__onchip_decap_pf"] >= 75.0
+
+    # 1. Contamination in generated RTL directly in gen/chipathon/ MUST be caught
+    megabytebeat_v = fake_repo / "gen/chipathon/megabytebeat.v"
+    orig_v = megabytebeat_v.read_text(encoding="utf-8")
+    megabytebeat_v.write_text(orig_v + f"// {schema_key}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    megabytebeat_v.write_text(orig_v, encoding="utf-8")
+
+    # 2. Contamination in generated IR directly in gen/chipathon/ MUST be caught
+    clk_ir = fake_repo / "gen/chipathon/clk_div.ir"
+    clk_ir.write_text(f"// leaked {forbid_tok}net\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    clk_ir.unlink()
+
+    # 3. Contamination in generated config.yaml directly in gen/chipathon/ MUST be caught
+    orig_cfg = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(orig_cfg + f"# {forbid_tok}supply\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+
+    # 4. Contamination in chipathon/final/ MUST be caught
+    final_sdc = ci_final / "sdc/MegaBytebeatChipathon.sdc"
+    orig_sdc = final_sdc.read_text(encoding="utf-8")
+    final_sdc.write_text(orig_sdc + f"# {forbid_tok}rail\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    final_sdc.write_text(orig_sdc, encoding="utf-8")
+
+    # 5. Contamination in chipathon/ source tree MUST be caught
+    leaky_src = fake_repo / "chipathon/extra_note.txt"
+    leaky_src.write_text(f"{forbid_tok}signal\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    leaky_src.unlink()
+
+    # 6. Contamination appearing only inside staged chipathon/bundle/ (e.g. bundled macro view) MUST be caught
+    dac_lib = fake_repo / "gen/dac/r2r_ladder_8bit.lib"
+    orig_dac_lib = dac_lib.read_text(encoding="utf-8")
+    dac_lib.write_text(orig_dac_lib + f"// {forbid_tok}leak\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Zero-contamination gate failed"):
+        stage_bundle.stage_bundle(
+            fake_repo, ci_final, ci_bundle, config_path=cfg_path, forbid_patterns=(forbid_tok,)
+        )
+    dac_lib.write_text(orig_dac_lib, encoding="utf-8")
+
+
+def test_lvs_check_pnl_to_spice_and_strip_stubs(tmp_path: Path) -> None:
+    """Verify deterministic 1:1 `.pnl.v` -> SPICE translation, stub stripping, and Netgen verdict parsing."""
     subckt_pins = {
         "gf180mcu_fd_sc_mcu7t5v0__tieh": ["Z", "VDD", "VNW", "VPW", "VSS"],
         "gf180mcu_fd_sc_mcu7t5v0__buf_4": ["I", "Z", "VDD", "VNW", "VPW", "VSS"],
@@ -565,6 +648,125 @@ def test_lvs_check_pnl_to_spice_and_strip_stubs() -> None:
     aligned_06 = lvs_check.align_fet_models(aligned_05, ref_06)
     assert aligned_06 == kl_06
 
+    # Verify parse_netgen_lvs_verdict accepts post-flatten retry match and rejects real failures
+    good_flatten_rpt = (
+        "Subcircuit summary:\n"
+        "Circuit 1: sc_adc_ramp_1ch_8b | Circuit 2: sc_adc_ramp_1ch_8b\n"
+        "---------------------------------------------------------------\n"
+        "Number of devices: 3 **Mismatch** | Number of devices: 2 **Mismatch**\n"
+        "---------------------------------------------------------------\n"
+        "Flattening instances of gf180mcu_fd_sc_mcu7t5v0__inv_1 in cell sc_adc_ramp_1ch_8b makes a better match\n"
+        "Making another compare attempt.\n"
+        "Device classes sc_adc_ramp_1ch_8b and sc_adc_ramp_1ch_8b are equivalent.\n"
+        "Device classes r2r_ladder_8bit and r2r_ladder_8bit are equivalent.\n"
+        "Subcircuit summary:\n"
+        "Circuit 1: MegaBytebeatChipathon | Circuit 2: MegaBytebeatChipathon\n"
+        "---------------------------------------------------------------\n"
+        "Number of devices: 5 | Number of devices: 5\n"
+        "---------------------------------------------------------------\n"
+        "Subcircuit pins:\n"
+        "Circuit 1: MegaBytebeatChipathon | Circuit 2: MegaBytebeatChipathon\n"
+        "---------------------------------------------------------------\n"
+        "VDD | VDD\n"
+        "VSS | VSS\n"
+        "---------------------------------------------------------------\n"
+        "Device classes MegaBytebeatChipathon and MegaBytebeatChipathon are equivalent.\n"
+        "Circuits match uniquely.\n"
+    )
+    assert lvs_check.parse_netgen_lvs_verdict(good_flatten_rpt, "", "MegaBytebeatChipathon")
+    assert not lvs_check.parse_netgen_lvs_verdict(
+        good_flatten_rpt.replace("VSS | VSS", "VSS | VDD **Mismatch**"),
+        "",
+        "MegaBytebeatChipathon",
+    )
+    assert not lvs_check.parse_netgen_lvs_verdict(
+        good_flatten_rpt + "Property errors were found.\n",
+        "",
+        "MegaBytebeatChipathon",
+    )
+    assert not lvs_check.parse_netgen_lvs_verdict(
+        "Circuit 1 cell gf180mcu_fd_sc_mcu7t5v0__inv_1 is a black box\n" + good_flatten_rpt,
+        "",
+        "MegaBytebeatChipathon",
+    )
+
+    # End-to-end real Netgen LVS check (when netgen + local GF180MCU PDK are installed)
+    pdk_root = Path.home() / ".ciel"
+    sc_spice = (
+        pdk_root / "gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/spice/gf180mcu_fd_sc_mcu7t5v0.spice"
+    )
+    if (shutil.which("netgen") or shutil.which("netgen-lvs")) and sc_spice.is_file():
+        ext_top = tmp_path / "top.spice"
+        ext_top.write_text(
+            ".subckt gf180mcu_fd_sc_mcu7t5v0__inv_1 I ZN VDD VNW VPW VSS\n.ends\n"
+            ".subckt gf180mcu_fd_sc_mcu7t5v0__fillcap_4 VDD VNW VPW VSS\n.ends\n"
+            ".subckt sc_adc_ramp_1ch_8b VDD VSS step[0] adc_in cmp\n.ends\n"
+            ".subckt r2r_ladder_8bit term in[0] out\n.ends\n"
+            ".subckt MegaBytebeatChipathon VDD VSS a y ua[0] ua[5]\n"
+            "X0 a y VDD VDD VSS VSS gf180mcu_fd_sc_mcu7t5v0__inv_1\n"
+            "X1 VDD VDD VSS VSS gf180mcu_fd_sc_mcu7t5v0__fillcap_4\n"
+            "X2 VDD VSS a ua[0] y sc_adc_ramp_1ch_8b\n"
+            "X3 VSS a ua[5] r2r_ladder_8bit\n"
+            ".ends\n",
+            encoding="utf-8",
+        )
+        pnl_file = tmp_path / "top.pnl.v"
+        pnl_file.write_text(
+            "module MegaBytebeatChipathon (inout VDD, inout VSS, input a, output y, inout [5:0] ua);\n"
+            "  gf180mcu_fd_sc_mcu7t5v0__inv_1 X0 (.I(a), .ZN(y), .VDD(VDD), .VNW(VDD), .VPW(VSS), .VSS(VSS));\n"
+            "  gf180mcu_fd_sc_mcu7t5v0__fillcap_4 X1 (.VDD(VDD), .VNW(VDD), .VPW(VSS), .VSS(VSS));\n"
+            "  sc_adc_ramp_1ch_8b X2 (.VDD(VDD), .VSS(VSS), .step(a), .adc_in(ua[0]), .cmp(y));\n"
+            "  r2r_ladder_8bit X3 (.term(VSS), .in(a), .out(ua[5]));\n"
+            "endmodule\n",
+            encoding="utf-8",
+        )
+        ext_adc = tmp_path / "adc.ext.spice"
+        ext_adc.write_text(
+            ".SUBCKT sc_adc_ramp_1ch_8b VDD VSS step[0] adc_in cmp\n"
+            "XM1 cmp step[0] VSS VSS nfet_06v0 W=8.2e-07 L=6e-07\n"
+            "XM2 cmp step[0] VDD VDD pfet_06v0 W=1.22e-06 L=5e-07\n"
+            "XR_0 step[0] adc_in VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            ".ENDS sc_adc_ramp_1ch_8b\n",
+            encoding="utf-8",
+        )
+        stg_adc = tmp_path / "adc.stg.spice"
+        stg_adc.write_text(
+            ".SUBCKT sc_adc_ramp_1ch_8b VDD VSS step[0] adc_in cmp\n"
+            "X_INV step[0] cmp VDD VDD VSS VSS gf180mcu_fd_sc_mcu7t5v0__inv_1\n"
+            "XR_0 step[0] adc_in VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            ".ENDS sc_adc_ramp_1ch_8b\n",
+            encoding="utf-8",
+        )
+        ext_dac = tmp_path / "dac.ext.spice"
+        ext_dac.write_text(
+            ".SUBCKT r2r_ladder_8bit VSS term in[0] out\n"
+            "XR_0 term in[0] VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            "XR_1 in[0] out VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            ".ENDS r2r_ladder_8bit\n",
+            encoding="utf-8",
+        )
+        stg_dac = tmp_path / "dac.stg.spice"
+        stg_dac.write_text(
+            ".GLOBAL VSS\n"
+            ".SUBCKT r2r_ladder_8bit term in[0] out\n"
+            "XR_0 term in[0] VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            "XR_1 in[0] out VSS ppolyf_u_1k_6p0 r_width=1.0e-6 r_length=19.8e-6\n"
+            ".ENDS r2r_ladder_8bit\n",
+            encoding="utf-8",
+        )
+        res = lvs_check.verify_flattened_lvs(
+            top_module="MegaBytebeatChipathon",
+            extracted_top_spice=ext_top,
+            pnl_verilog=pnl_file,
+            staged_adc_spice=stg_adc,
+            staged_dac_spice=stg_dac,
+            extracted_adc_spice=ext_adc,
+            extracted_dac_spice=ext_dac,
+            pdk_root=pdk_root,
+            work_dir=tmp_path / "lvs_work",
+        )
+        assert res.matched, res.report_text
+
 
 def test_chipathon_dieshot_render_and_workflow_wiring(tmp_path: Path) -> None:
     """Verify `chipathon.dieshot` renders a valid PNG and `.github/workflows/chipathon.yaml` is wired cleanly."""
@@ -592,7 +794,9 @@ def test_chipathon_dieshot_render_and_workflow_wiring(tmp_path: Path) -> None:
     assert "chipathon.stage_bundle" in wf_text
     assert "--forbid" in wf_text
     assert "chipathon.lvs_check" in wf_text
+    assert "libs.tech/klayout/tech/drc/gf180mcu.drc" in wf_text
     assert "-rd metal_top=11K" in wf_text and "-rd run_mode=deep" in wf_text
+    assert "-rd threads=4" in wf_text
 
     # Guard against forbidden legacy tokens leaking into chipathon/ or bundled shared sources
     forbid_tokens = tuple(re.findall(r"--forbid\s+(\S+)", wf_text))

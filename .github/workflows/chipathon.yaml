@@ -244,8 +244,12 @@ jobs:
       - name: Standalone KLayout Chipathon DRC verification (all,-cup,-density,-dummy / FEOL+BEOL+Antenna)
         run: |
           mkdir -p gen/chipathon/klayout_drc
-          if [[ -f "${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/drc/gf180mcu.drc" ]]; then
-            klayout -zz -r "${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/drc/gf180mcu.drc" \
+          DRC_RUNSET="${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/tech/drc/gf180mcu.drc"
+          if [[ ! -f "$DRC_RUNSET" ]]; then
+            DRC_RUNSET="${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/drc/gf180mcu.drc"
+          fi
+          if [[ -f "$DRC_RUNSET" ]]; then
+            klayout -b -zz -r "$DRC_RUNSET" \
               -rd input="$PWD/chipathon/bundle/final/gds/MegaBytebeatChipathon.gds" \
               -rd topcell=MegaBytebeatChipathon \
               -rd report="$PWD/gen/chipathon/klayout_drc/MegaBytebeatChipathon.lyrdb" \
@@ -253,7 +257,7 @@ jobs:
               -rd metal_level=5LM \
               -rd mim_option=B \
               -rd run_mode=deep \
-              -rd thr=4 \
+              -rd threads=4 \
               -rd decks=all,-cup,-density,-dummy
             uv run python -c '
           import sys, xml.etree.ElementTree as ET

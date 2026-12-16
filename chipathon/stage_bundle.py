@@ -414,6 +414,36 @@ def rewrite_config_for_bundle(config_text: str) -> str:
     return re.sub(r"dir::([^\s,'\"\]]+)", _map_ref, config_text)
 
 
+def _collect_forbid_scan_paths(
+    chipathon_dir: Path,
+    gen_chipathon_dir: Path,
+    final_dir: Path,
+    out_dir: Path,
+) -> list[Path]:
+    """Collect paths for zero-contamination scanning, excluding LibreLane's internal `runs/` dir.
+
+    LibreLane 3.1 auto-serializes its built-in blackbox-model schema key into every step's
+    `gen/chipathon/runs/RUN_*/<step>/config.json`, which falsely trips legacy-prefix gates.
+    All Chipathon sources (`chipathon/`), generated XLS/floorplan outputs under
+    `gen/chipathon/` (everything outside `runs/`), hardened `final_dir`, and staged `out_dir`
+    remain strictly audited (including KLayout GDS cell/text inspection).
+    """
+    skip_in_chipathon = {final_dir.resolve(), out_dir.resolve()}
+    scan_paths: list[Path] = []
+    if chipathon_dir.is_dir():
+        for entry in sorted(chipathon_dir.iterdir()):
+            if entry.resolve() in skip_in_chipathon:
+                continue
+            scan_paths.append(entry)
+    if gen_chipathon_dir.is_dir():
+        for entry in sorted(gen_chipathon_dir.iterdir()):
+            if entry.name == "runs":
+                continue
+            scan_paths.append(entry)
+    scan_paths.extend([final_dir, out_dir])
+    return scan_paths
+
+
 def stage_bundle(
     repo_root: Path,
     final_dir: Path,
@@ -504,12 +534,12 @@ def stage_bundle(
     metrics = validate_bundle(out_dir)
 
     if forbid_patterns:
-        scan_paths = [
+        scan_paths = _collect_forbid_scan_paths(
             chipathon_dir,
             gen_dir / "chipathon",
             final_dir,
             out_dir,
-        ]
+        )
         hits = chip.find_forbidden_strings(scan_paths, forbid_patterns)
         if hits:
             preview = "; ".join(hits[:10])

@@ -236,6 +236,76 @@ def pnl_verilog_to_spice(
     return "\n".join(lines), inst_count
 
 
+def parse_netgen_lvs_verdict(
+    report: str,
+    log: str,
+    top_module: str,
+    *,
+    required_cells: tuple[str, ...] = ("sc_adc_ramp_1ch_8b", "r2r_ladder_8bit"),
+) -> bool:
+    """Evaluate Netgen LVS report strictly, tolerating benign pre-flatten retry summaries.
+
+    When Netgen compares a flat KLayout-extracted analog macro (`sc_adc_ramp_1ch_8b`) against a
+    hierarchical schematic instantiating PDK stdcells, Netgen first logs a pre-flatten
+    `Number of devices: ... **Mismatch**` summary, then prints `Flattening instances of ...` and
+    `Making another compare attempt.`, and finally concludes `Circuits match uniquely.`. Pin
+    mismatches inside any `Subcircuit pins:` table, property errors, black-box cells, non-matching
+    netlists, or missing cell equivalence declarations still fail closed.
+    """
+    has_prop_err = (
+        "Property errors were found." in report
+        or "There were property errors." in report
+        or "Property errors were found." in log
+    )
+    if has_prop_err:
+        return False
+
+    # Check every `Subcircuit pins:` section for pin-level `**Mismatch**` markers.
+    pin_blocks = re.findall(
+        r"Subcircuit pins:\s*\n[\s\S]*?\n-{10,}\n([\s\S]*?)\n-{10,}",
+        report,
+    )
+    has_pin_mismatch = (
+        any("**Mismatch**" in blk for blk in pin_blocks)
+        or "Pin matching failed" in report
+        or "Netlists match with pin mismatches" in report
+    )
+    if has_pin_mismatch:
+        return False
+
+    # Check the final summary block for `top_module` (after any flattening retry).
+    top_summaries = re.findall(
+        rf"Subcircuit summary:\s*\nCircuit 1:\s*{re.escape(top_module)}\b[\s\S]*?\n-{{10,}}\n([\s\S]*?)\n-{{10,}}",
+        report,
+    )
+    if not top_summaries or "**Mismatch**" in top_summaries[-1]:
+        return False
+
+    has_blackbox = (
+        "is a black-box" in report
+        or "is a black box" in report
+        or "black-box" in log.lower()
+        or "is a black box" in log.lower()
+        or any(f"Cell {cell} (0)" in report for cell in required_cells)
+    )
+    if has_blackbox:
+        return False
+
+    if "Netlists do not match." in report or "Circuits do not match." in report:
+        return False
+
+    for cell in (*required_cells, top_module):
+        if f"Device classes {cell} and {cell} are equivalent." not in report:
+            return False
+
+    nonempty_lines = [ln.strip() for ln in report.splitlines() if ln.strip() and ln.strip() != "."]
+    final_line = nonempty_lines[-1] if nonempty_lines else ""
+    return final_line in (
+        "Circuits match uniquely.",
+        "Final result: Circuits match uniquely.",
+    )
+
+
 def verify_flattened_lvs(
     *,
     top_module: str,
@@ -305,10 +375,15 @@ def verify_flattened_lvs(
     ext_dac_prepared = work_abs / "r2r_ladder_8bit.extracted.lvs.spice"
     ext_dac_prepared.write_text(ext_dac_text, encoding="utf-8")
 
-    # Strip empty blackbox stubs from LibreLane's Magic-extracted top SPICE and splice real subckts.
+    # Strip all empty LEF-abstract `.subckt` stubs (stdcells + analog macros) from LibreLane's
+    # Magic-extracted top SPICE so `.include`d PDK stdcells and extracted analog macros are never
+    # shadowed by empty blackbox definitions.
+    drop_stubs = (set(subckt_pins.keys()) | {"sc_adc_ramp_1ch_8b", "r2r_ladder_8bit"}) - {
+        top_module
+    }
     stripped_top = work_abs / f"{top_module}.stripped.spice"
     stripped_top.write_text(
-        strip_empty_subckts(top_ext_text, {"sc_adc_ramp_1ch_8b", "r2r_ladder_8bit"}),
+        strip_empty_subckts(top_ext_text, drop_stubs),
         encoding="utf-8",
     )
 
@@ -373,29 +448,7 @@ def verify_flattened_lvs(
     )
     log = res.stdout + res.stderr
 
-    has_prop_err = (
-        "Property errors were found." in report
-        or "There were property errors." in report
-        or "Property errors were found." in log
-    )
-    has_pin_mismatch = (
-        "**Mismatch**" in report
-        or "Pin matching failed" in report
-        or "Netlists match with pin mismatches" in report
-    )
-    has_blackbox = (
-        "is a black-box" in report
-        or "black-box" in log.lower()
-        or ("Cell r2r_ladder_8bit (0)" in report or "Cell sc_adc_ramp_1ch_8b (0)" in report)
-    )
-    matched = (
-        res.returncode == 0
-        and "Circuits match uniquely." in report
-        and "Netlists do not match." not in report
-        and not has_prop_err
-        and not has_pin_mismatch
-        and not has_blackbox
-    )
+    matched = res.returncode == 0 and parse_netgen_lvs_verdict(report, log, top_module)
     return FlattenedLvsResult(
         matched=matched,
         report_path=report_path,
