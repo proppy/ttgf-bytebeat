@@ -89,7 +89,7 @@ async def cocotb_wav_ams(dut):
     sum_sq_err_lsb = 0.0
     total_ams_pts = 0
 
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         golden_buf = bytearray(
             eval_ishikai_track(t, ishikai_track, False) for t in range(num_samples)
         )
@@ -108,11 +108,11 @@ async def cocotb_wav_ams(dut):
         write_wav(ams_wav, quantize_voltages_8bit(v_track, lsb))
         write_wav_16bit(out_dir / f"{stem}_{suffix}_ams_16bit.wav", v_track, vdd=ams.vdd)
         assert filecmp.cmp(ams_wav, golden_wav, shallow=False), (
-            f"[ishikai] {ams_wav.name} differs from {golden_wav.name}"
+            f"[{variant.name}] {ams_wav.name} differs from {golden_wav.name}"
         )
         rms_err_lsb = math.sqrt(sum_sq_err_lsb / total_ams_pts)
         dut._log.info(
-            f"[ishikai] Verified track {stem} AMS WAV x {num_samples} samples "
+            f"[{variant.name}] Verified track {stem} AMS WAV x {num_samples} samples "
             f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz, {ams.vdd:.1f}V, {suffix}): "
             f"max|V_ams - V_ideal|={max_ams_err_lsb:.4f} LSB, rms={rms_err_lsb:.4f} LSB -> {out_dir}"
         )
@@ -161,7 +161,7 @@ async def cocotb_wav_param_sweep_ams(dut):
     suffix = sim_suffix()
     spef_path = resolve_variant_spef(variant)
 
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
         track = 2
@@ -226,7 +226,7 @@ async def cocotb_wav_param_sweep_ams(dut):
                     t_sample = (t_cur - 1) & 0xFFFFFFFF
                     exp = eval_ishikai_track(t_sample, track, True, cv8)
                     assert code == exp, (
-                        f"[ishikai] AMS sweep step={step_idx} t={t_sample}: {code} != {exp}"
+                        f"[{variant.name}] AMS sweep step={step_idx} t={t_sample}: {code} != {exp}"
                     )
                     captured_buf.append(code)
                     golden_buf.append(exp)
@@ -243,7 +243,7 @@ async def cocotb_wav_param_sweep_ams(dut):
         for s_idx, (code, v_val) in enumerate(zip(captured_buf, v_track, strict=True)):
             tran_err = abs(v_val - dac_luts[0][code]) / lsb
             assert tran_err < 0.05, (
-                f"[ishikai] AMS sweep s={s_idx}: tran_err={tran_err:.4f} >= 0.05"
+                f"[{variant.name}] AMS sweep s={s_idx}: tran_err={tran_err:.4f} >= 0.05"
             )
         stem = f"{track:02d}_{TRACK_NAMES_24[track]}"
         golden_wav = out_dir / f"{stem}_golden.wav"

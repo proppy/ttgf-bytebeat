@@ -33,8 +33,18 @@ def _assert_outputs_resolvable(dut, variant: VariantConfig) -> None:
         assert dut.ua.value[4].is_resolvable, f"ua[4] has X/Z: {dut.ua.value}"
         assert dut.ua.value[5].is_resolvable, f"ua[5] has X/Z: {dut.ua.value}"
     else:
-        assert dut.vdd_bb_hi_s.value.is_resolvable, f"vdd_bb_hi_s has X/Z: {dut.vdd_bb_hi_s.value}"
-        assert dut.vss_lo_s.value.is_resolvable, f"vss_lo_s has X/Z: {dut.vss_lo_s.value}"
+        for sig in (*variant.high_tie_outputs, *variant.low_tie_outputs):
+            val = getattr(dut, sig).value
+            assert val.is_resolvable, f"{sig} has X/Z: {val}"
+
+
+def _assert_tie_outputs(dut, variant: VariantConfig, label: str = "") -> None:
+    """Assert all high/low pad-control tie outputs match their static logic levels."""
+    pfx = f"{label}: " if label else ""
+    for sig in variant.high_tie_outputs:
+        assert int(getattr(dut, sig).value) == 1, f"{pfx}{sig} != 1"
+    for sig in variant.low_tie_outputs:
+        assert int(getattr(dut, sig).value) == 0, f"{pfx}{sig} != 0"
 
 
 def _assert_clamped_zero(dut, adapter: TopDutAdapter, variant: VariantConfig, label: str) -> None:
@@ -47,15 +57,14 @@ def _assert_clamped_zero(dut, adapter: TopDutAdapter, variant: VariantConfig, la
         assert adapter.read_ua_msbs() == [0, 0], f"{label}: ua MSBs not 0"
         assert adapter.adc.ladder_codes() == [0] * 4, f"{label}: 4b ADC ladders not 0"
     else:
-        assert int(dut.vdd_bb_hi_s.value) == 1, f"{label}: vdd_bb_hi_s != 1"
-        assert int(dut.vss_lo_s.value) == 0, f"{label}: vss_lo_s != 0"
+        _assert_tie_outputs(dut, variant, label)
         assert adapter.adc.ladder_codes() == [0] * 5, f"{label}: 5x 8b ADC ladders not 0"
     assert adapter.dac.codes() == [0] * variant.n_dacs, f"{label}: DAC codes not 0"
     assert adapter.dac.voltages() == [0.0] * variant.n_dacs, f"{label}: DAC voltages not 0"
 
 
 def _expected_default_dacs(variant: VariantConfig, t_idx: int, *, track: int = 2) -> list[int]:
-    """Expected power-on DAC codes: `(t_idx, INIT_PARAMS)` on TT, canonical Track 2 on ISHI-KAI."""
+    """Expected power-on DAC codes: `(t_idx, INIT_PARAMS)` on TT, canonical Track 2 on 24-track macros."""
     if variant.name == "tt":
         exp_24 = eval_tracks_24(t_idx, *INIT_PARAMS)
         return [exp_24[2], exp_24[1]]
@@ -65,7 +74,7 @@ def _expected_default_dacs(variant: VariantConfig, t_idx: int, *, track: int = 2
 def _assert_active_dacs(
     dut, adapter: TopDutAdapter, variant: VariantConfig, exp_dacs: list[int], label: str
 ) -> None:
-    """Assert zero-X bit-exact DAC codes (and TT `uo_out`/`ua` MSBs or ISHI-KAI ties)."""
+    """Assert zero-X bit-exact DAC codes (and TT `uo_out`/`ua` MSBs or macro tie outputs)."""
     _assert_outputs_resolvable(dut, variant)
     got_dacs = adapter.dac.codes()
     assert got_dacs == exp_dacs, (
@@ -79,8 +88,7 @@ def _assert_active_dacs(
         )
         assert adapter.read_ua_msbs() == [(c >> 7) & 1 for c in exp_dacs]
     else:
-        assert int(dut.vdd_bb_hi_s.value) == 1
-        assert int(dut.vss_lo_s.value) == 0
+        _assert_tie_outputs(dut, variant, label)
 
 
 @cocotb.test()
@@ -91,7 +99,7 @@ async def cocotb_reset_and_standby(dut):
     await adapter.init_in_reset(dac0_sel=2, dac1_sel=1)
     _assert_clamped_zero(dut, adapter, variant, "initial reset")
 
-    # Frame 2 (t=1): non-zero on both TT ([255, 1]) & ISHI-KAI Track 2 untitleddroid ([255]).
+    # Frame 2 (t=1): non-zero on both TT ([255, 1]) & 24-track Track 2 untitleddroid ([255]).
     exp_f2 = _expected_default_dacs(variant, 1, track=2)
     assert any(c != 0 for c in exp_f2)
 
@@ -113,7 +121,7 @@ async def cocotb_reset_and_standby(dut):
 
         # Standby clamp (`ena=0`): zeroes all ADC/DAC ladders and digital outputs.
         await adapter.set_ena(0)
-        if variant.name == "ishikai":
+        if variant.is_24track_macro:
             await ClockCycles(dut.clk, 4)
         await Timer(500, unit="ns")
         _assert_clamped_zero(dut, adapter, variant, "standby ena=0")
@@ -130,7 +138,7 @@ async def cocotb_reset_and_standby(dut):
                 dut, adapter, variant, _expected_default_dacs(variant, 2), "ena=1 resumed Frame 3"
             )
         else:
-            # ISHI-KAI ena=0 synchronously flushes core to Frame 0 / base_track=0; ena=1 restarts cleanly.
+            # 24-track macro ena=0 synchronously flushes core to Frame 0 / base_track=0; ena=1 restarts cleanly.
             await adapter.set_ena(1)
             await adapter.wait_core_ticks(1)
             await Timer(500, unit="ns")
@@ -185,8 +193,7 @@ async def _run_ishikai_sdf_short_window(dut, variant: VariantConfig) -> None:
         await h.run_ticks(5)
         assert h.base_track == 2
         _assert_outputs_resolvable(dut, variant)
-        assert int(dut.vdd_bb_hi_s.value) == 1
-        assert int(dut.vss_lo_s.value) == 0
+        _assert_tie_outputs(dut, variant, "SDF active")
 
         # Deassert ena -> 1 flush pulse + full clamp of 1 DAC & 5 ADCs, then bit-exact ena=1 recovery.
         await h.adapter.set_ena(0)
@@ -201,7 +208,7 @@ async def _run_ishikai_sdf_short_window(dut, variant: VariantConfig) -> None:
 
 
 async def _run_ishikai_mixed_signal_8b(dut, variant: VariantConfig) -> None:
-    """19-pad ISHI-KAI end-to-end mixed-signal sweep: 5x 8b ADC, adc_en, needle_en, standby & reset."""
+    """24-track 5V macro end-to-end mixed-signal sweep: 5x 8b ADC, adc_en, needle_en, standby & reset."""
     adapter = TopDutAdapter(dut, variant)
     await adapter.init_in_reset(adc_en=True, needle_en=True)
 
@@ -271,7 +278,7 @@ async def _run_ishikai_mixed_signal_8b(dut, variant: VariantConfig) -> None:
 async def cocotb_end_to_end_mixed_signal(dut):
     """Bit-exact mixed-signal sweep: ADC CV sweeps, boundary CVs, mux/needle, `ena` & `rst_n` recovery."""
     variant = current_variant()
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         if is_sdf_mode():
             await _run_ishikai_sdf_short_window(dut, variant)
         else:
@@ -513,7 +520,7 @@ async def cocotb_transport_priority_and_freerun_resume(dut):
         await tr.run_ticks(8, step_mode=False)
         assert (tr.t >> 8) == 2
         assert tr.t == t_before_resume + 2
-        assert (tr.t & 0xFF) == (3 if variant.name == "ishikai" else 5)
+        assert (tr.t & 0xFF) == (3 if variant.is_24track_macro else 5)
 
         # Simultaneous t_reset + step_mode + step_in: t_reset takes strict priority (`t = 0`).
         await tr.run_ticks(4, step_mode=True, hold_step=True, hold_rst=True)

@@ -24,6 +24,7 @@ ADC_DIR = REPO_ROOT / "adc"
 DAC_DIR = REPO_ROOT / "dac"
 TTGF_DIR = REPO_ROOT / "ttgf"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
+CHIPATHON_DIR = REPO_ROOT / "chipathon"
 GEN_DIR = REPO_ROOT / "gen"
 SIM_BUILD_DIR = GEN_DIR / "sim_build"
 OUTPUT_DIR = GEN_DIR / "output"
@@ -38,6 +39,21 @@ SAMPLE_TICKS = 4
 CORE_PERIOD_PS = 31_250_000  # 32.000 kHz core tick = 1/4 of 8000 Hz audio sample
 INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)  # AdcState reset default 0x0a2a
 
+CHIPATHON_DIGITAL_INPUTS: tuple[str, ...] = (
+    "clk",
+    "rst_n",
+    "ena",
+    "adc_en",
+    "needle_en",
+    "track_up",
+    "track_down",
+    "step_in",
+    "step_mode",
+    "t_reset",
+    "grain_up",
+    "grain_down",
+)
+
 _SPEF_DISABLE_VALUES = frozenset({"0", "none", "off", "false"})
 _BUILD_CACHE: dict[tuple, Path] = {}
 
@@ -51,7 +67,7 @@ _CHILD_PATH_ENV_VARS: tuple[tuple[str, bool], ...] = (
 
 @dataclass(frozen=True)
 class VariantConfig:
-    """Configuration for a top-level chip/macro variant (`tt` or `ishikai`)."""
+    """Configuration for a top-level chip/macro variant (`tt`, `ishikai`, or `chipathon`)."""
 
     name: str
     hdl_toplevel: str
@@ -73,12 +89,32 @@ class VariantConfig:
     wav_samples_icarus: int
     dac_pvt_corners: tuple[tuple[str, str, float, float, float], ...]
     adc_pvt_corners: tuple[tuple[str, str, float, float, float, float], ...]
+    is_24track_macro: bool = False
+    high_tie_outputs: tuple[str, ...] = ()
+    low_tie_outputs: tuple[str, ...] = ()
+    tb_verilog: Path | None = None
+    top_verilog: Path | None = None
+    clk_div_rtl_env: str = ""
+    clk_div_rtl_default: Path | None = None
+    adc8_rtl_env: str = ""
+    adc8_rtl_default: Path | None = None
 
     def default_wav_samples(self, *, sim: str, gates: bool) -> int:
         if sim != "verilator":
             return self.wav_samples_icarus
         return self.wav_samples_gl_verilator if gates else self.wav_samples_rtl_verilator
 
+
+_PVT_5V_DAC_CORNERS: tuple[tuple[str, str, float, float, float], ...] = (
+    ("typical", "res_typical", 5.0, 25.0, 0.50),
+    ("ss", "res_ss", 4.5, 125.0, 0.50),
+    ("ff", "res_ff", 5.5, -40.0, 0.60),
+)
+_PVT_5V_ADC_CORNERS: tuple[tuple[str, str, float, float, float, float], ...] = (
+    ("typical", "res_typical", 5.0, 25.0, 0.50, 1.00),
+    ("ss", "res_ss", 4.5, 125.0, 0.50, 1.00),
+    ("ff", "res_ff", 5.5, -40.0, 0.50, 1.00),
+)
 
 VARIANTS: dict[str, VariantConfig] = {
     "tt": VariantConfig(
@@ -109,6 +145,8 @@ VARIANTS: dict[str, VariantConfig] = {
             ("typical", "res_typical", 3.3, 27.0, 0.25, 0.50),
             ("ss", "res_ff", 3.0, 125.0, 0.50, 0.50),
         ),
+        tb_verilog=TTGF_DIR / "tb.v",
+        top_verilog=TTGF_DIR / "tt_um_proppy_megabytebeat.v",
     ),
     "ishikai": VariantConfig(
         name="ishikai",
@@ -129,20 +167,52 @@ VARIANTS: dict[str, VariantConfig] = {
         wav_samples_rtl_verilator=256,
         wav_samples_gl_verilator=64,
         wav_samples_icarus=32,
-        dac_pvt_corners=(
-            ("typical", "res_typical", 5.0, 25.0, 0.50),
-            ("ss", "res_ss", 4.5, 125.0, 0.50),
-            ("ff", "res_ff", 5.5, -40.0, 0.60),
-        ),
-        adc_pvt_corners=(
-            ("typical", "res_typical", 5.0, 25.0, 0.50, 1.00),
-            ("ss", "res_ss", 4.5, 125.0, 0.50, 1.00),
-            ("ff", "res_ff", 5.5, -40.0, 0.50, 1.00),
-        ),
+        dac_pvt_corners=_PVT_5V_DAC_CORNERS,
+        adc_pvt_corners=_PVT_5V_ADC_CORNERS,
+        is_24track_macro=True,
+        high_tie_outputs=("vdd_bb_hi_s",),
+        low_tie_outputs=("vss_lo_s",),
+        tb_verilog=ISHIKAI_DIR / "tb_ishikai_macro.v",
+        top_verilog=ISHIKAI_DIR / "megabytebeat_macro.sv",
+        clk_div_rtl_env="ISHIKAI_CLK_DIV_RTL",
+        clk_div_rtl_default=REPO_ROOT / "gen/ishikai/clk_div.v",
+        adc8_rtl_env="ISHIKAI_ADC8_RTL",
+        adc8_rtl_default=REPO_ROOT / "gen/ishikai/adc_ramp_8b.v",
+    ),
+    "chipathon": VariantConfig(
+        name="chipathon",
+        hdl_toplevel="chipathon_macro_tb",
+        dut_module="MegaBytebeatChipathon",
+        vdd=5.0,
+        n_tracks=24,
+        n_dacs=1,
+        tick_div=250,
+        clk_period_ps=125_000,
+        adc_in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]", "ua[4]"),
+        dac_out_nets=("ua[5]",),
+        rtl_env="CHIPATHON_CORE_RTL",
+        rtl_default=REPO_ROOT / "gen/chipathon/megabytebeat.v",
+        gl_netlist_default=CHIPATHON_DIR / "final/pnl/MegaBytebeatChipathon.pnl.v",
+        gl_netlist_nl_default=CHIPATHON_DIR / "final/nl/MegaBytebeatChipathon.nl.v",
+        spef_default=CHIPATHON_DIR / "final/spef",
+        wav_samples_rtl_verilator=256,
+        wav_samples_gl_verilator=64,
+        wav_samples_icarus=32,
+        dac_pvt_corners=_PVT_5V_DAC_CORNERS,
+        adc_pvt_corners=_PVT_5V_ADC_CORNERS,
+        is_24track_macro=True,
+        high_tie_outputs=tuple(f"{name}_PD" for name in CHIPATHON_DIGITAL_INPUTS),
+        low_tie_outputs=tuple(f"{name}_PU" for name in CHIPATHON_DIGITAL_INPUTS),
+        tb_verilog=CHIPATHON_DIR / "tb_chipathon_macro.v",
+        top_verilog=CHIPATHON_DIR / "MegaBytebeatChipathon.sv",
+        clk_div_rtl_env="CHIPATHON_CLK_DIV_RTL",
+        clk_div_rtl_default=REPO_ROOT / "gen/chipathon/clk_div.v",
+        adc8_rtl_env="CHIPATHON_ADC8_RTL",
+        adc8_rtl_default=REPO_ROOT / "gen/chipathon/adc_ramp_8b.v",
     ),
 }
 
-VARIANT_NAMES: tuple[str, ...] = ("tt", "ishikai")
+VARIANT_NAMES: tuple[str, ...] = ("tt", "ishikai", "chipathon")
 
 
 def pack_tt_ui(
@@ -304,13 +374,13 @@ def _resolve_file(env_var: str, default_path: Path, hint: str) -> Path:
 
 
 def _netlist_has_power_pins(netlist: Path, dut_module: str) -> bool:
-    """Return True iff `dut_module` in `netlist` declares power/ground ports (`VDD_BB`/`VPWR`/etc.)."""
+    """Return True iff `dut_module` in `netlist` declares power/ground ports (`VDD`/`VDD_BB`/`VPWR`/etc.)."""
     with netlist.open("r", errors="replace") as fh:
         head = fh.read(16384)
     match = re.search(rf"\bmodule\s+{re.escape(dut_module)}\s*\(([^;]*?)\)\s*;", head, re.DOTALL)
     if not match:
         return True
-    return bool(re.search(r"\b(?:VDD_BB|VPWR|VGND|VSS)\b", match.group(1)))
+    return bool(re.search(r"\b(?:VDD|VDD_BB|VPWR|VGND|VSS)\b", match.group(1)))
 
 
 def resolve_variant_sources(
@@ -355,11 +425,12 @@ def resolve_variant_sources(
                 f"Missing gate-level netlist for {variant.name}: {gl_netlist} (set GL_NETLIST)"
             )
 
-        tb_v = (TTGF_DIR / "tb.v") if variant.name == "tt" else (ISHIKAI_DIR / "tb_ishikai_macro.v")
+        assert variant.tb_verilog is not None, f"Missing tb_verilog for {variant.name}"
+        tb_v = variant.tb_verilog
         adc_stub = (
-            ADC_DIR / "sc_adc_ramp_1ch_4b.v"
-            if variant.name == "tt"
-            else ADC_DIR / "sc_adc_ramp_1ch_8b.v"
+            ADC_DIR / "sc_adc_ramp_1ch_8b.v"
+            if variant.is_24track_macro
+            else ADC_DIR / "sc_adc_ramp_1ch_4b.v"
         )
         gl_sources = [
             primitives_v,
@@ -378,11 +449,12 @@ def resolve_variant_sources(
         DAC_DIR / "r2r_ladder_8bit.v",
     ]
     core_rtl = _resolve_file(variant.rtl_env, variant.rtl_default, "generate XLS RTL first")
+    assert variant.tb_verilog is not None and variant.top_verilog is not None
     if variant.name == "tt":
         sources.extend(
             [
-                TTGF_DIR / "tb.v",
-                TTGF_DIR / "tt_um_proppy_megabytebeat.v",
+                variant.tb_verilog,
+                variant.top_verilog,
                 STUFF_DIR / "input_sync.v",
                 core_rtl,
                 ADC_DIR / "sc_adc_ramp_1ch_4b.v",
@@ -391,21 +463,22 @@ def resolve_variant_sources(
         )
         return sources, (core_rtl.resolve(),)
 
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
+        assert variant.clk_div_rtl_default is not None and variant.adc8_rtl_default is not None
         clk_div_v = _resolve_file(
-            "ISHIKAI_CLK_DIV_RTL",
-            REPO_ROOT / "gen/ishikai/clk_div.v",
+            variant.clk_div_rtl_env,
+            variant.clk_div_rtl_default,
             "generate XLS clk_div RTL first",
         )
         adc8_v = _resolve_file(
-            "ISHIKAI_ADC8_RTL",
-            REPO_ROOT / "gen/ishikai/adc_ramp_8b.v",
+            variant.adc8_rtl_env,
+            variant.adc8_rtl_default,
             "generate XLS adc_ramp_8b RTL first",
         )
         sources.extend(
             [
-                ISHIKAI_DIR / "tb_ishikai_macro.v",
-                ISHIKAI_DIR / "megabytebeat_macro.sv",
+                variant.tb_verilog,
+                variant.top_verilog,
                 STUFF_DIR / "input_sync.v",
                 clk_div_v,
                 adc8_v,

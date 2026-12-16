@@ -100,3 +100,43 @@ def test_corner_voltage_vsrc_and_ir_drop_helpers() -> None:
     assert chip.validate_ir_drop_metrics(ok_metrics, nets=("VDD_BB", "VSS"), max_drop_v=0.2) == []
     bad = chip.validate_ir_drop_metrics(ok_metrics, nets=("VDD_BB", "VSS"), max_drop_v=0.01)
     assert len(bad) == 3
+
+
+def test_find_forbidden_strings_text_and_gds(tmp_path: Path) -> None:
+    """Verify `find_forbidden_strings` checks text case-insensitively and GDS cells/labels semantically."""
+    import klayout.db as kdb
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "module.sv").write_text(
+        "module MegaBytebeatChipathon (inout VDD, VSS);\nendmodule\n"
+    )
+    clean_gds = clean_dir / "clean.gds"
+    ly_ok = kdb.Layout()
+    ly_ok.dbu = 0.001
+    top_ok = ly_ok.create_cell("MegaBytebeatChipathon")
+    top_ok.shapes(ly_ok.layer(36, 10)).insert(kdb.DText("VDD", 10.0, 10.0))
+    ly_ok.write(str(clean_gds))
+
+    patterns = ("ishikai", "vdd_bb", "bb_")
+    assert chip.find_forbidden_strings([clean_dir], patterns) == []
+
+    # Dirty text file
+    dirty_dir = tmp_path / "dirty"
+    dirty_dir.mkdir()
+    (dirty_dir / "bad.txt").write_text("signal VDD_BB and BB_ena and Ishikai\n")
+    hits = chip.find_forbidden_strings([dirty_dir], patterns)
+    assert len(hits) == 1
+    assert "bad.txt:1" in hits[0]
+
+    # Dirty GDS cell name and label text
+    dirty_gds = tmp_path / "dirty.gds"
+    ly_bad = kdb.Layout()
+    ly_bad.dbu = 0.001
+    top_bad = ly_bad.create_cell("ishikai_bad_cell")
+    top_bad.shapes(ly_bad.layer(36, 10)).insert(kdb.DText("VDD_BB", 10.0, 10.0))
+    ly_bad.write(str(dirty_gds))
+    gds_hits = chip.find_forbidden_strings([], patterns, gds_paths=[dirty_gds])
+    assert len(gds_hits) == 2
+    assert any("ishikai_bad_cell" in h for h in gds_hits)
+    assert any("VDD_BB" in h for h in gds_hits)

@@ -618,3 +618,105 @@ def build_required_macros(
 
     dac.build(out_dir=dac_out_dir)
     dac.verify(out_dir=dac_out_dir)
+
+
+_BINARY_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".gds",
+        ".oas",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".wav",
+        ".pdf",
+        ".pyc",
+        ".so",
+        ".o",
+        ".a",
+        ".gz",
+        ".tar",
+        ".zip",
+        ".fst",
+        ".odb",
+        ".db",
+    }
+)
+
+
+def find_forbidden_strings(
+    paths: list[Path] | tuple[Path, ...],
+    patterns: list[str] | tuple[str, ...],
+    *,
+    gds_paths: list[Path] | tuple[Path, ...] = (),
+) -> list[str]:
+    """Scan text files/directories and GDS cell/text objects for forbidden regex patterns.
+
+    Matching is case-insensitive. Binary files (including `.gds`) are skipped during text
+    scanning; `.gds` files discovered under `paths` or listed in `gds_paths` are inspected
+    semantically via `klayout.db.Layout` (cell names and text/label strings across all layers).
+    """
+    clean_pats = [p for p in patterns if p]
+    if not clean_pats:
+        return []
+    rx = re.compile("|".join(f"(?:{p})" for p in clean_pats), flags=re.IGNORECASE)
+
+    findings: list[str] = []
+    seen_gds: set[Path] = set()
+    gds_queue: list[Path] = []
+
+    def _enqueue_gds(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen_gds:
+            seen_gds.add(rp)
+            gds_queue.append(p)
+
+    for gp in gds_paths:
+        if gp.is_file():
+            _enqueue_gds(gp)
+
+    for root in paths:
+        if not root.exists():
+            continue
+        files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+        for fp in files:
+            if "__pycache__" in fp.parts:
+                continue
+            suffix = fp.suffix.lower()
+            if suffix == ".gds":
+                _enqueue_gds(fp)
+                continue
+            if suffix in _BINARY_SUFFIXES:
+                continue
+            try:
+                raw = fp.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                m = rx.search(line)
+                if m:
+                    findings.append(f"{fp}:{lineno}: matched {m.group(0)!r}")
+
+    if gds_queue:
+        import klayout.db as kdb
+
+        for gp in gds_queue:
+            ly = kdb.Layout()
+            ly.read(str(gp))
+            layer_indices = list(ly.layer_indices())
+            for cell in ly.each_cell():
+                m_cell = rx.search(cell.name)
+                if m_cell:
+                    findings.append(f"{gp}: cell {cell.name!r} matched {m_cell.group(0)!r}")
+                for li in layer_indices:
+                    for shape in cell.shapes(li).each(kdb.Shapes.STexts):
+                        txt = shape.text.string
+                        m_txt = rx.search(txt)
+                        if m_txt:
+                            findings.append(
+                                f"{gp}: cell {cell.name!r} text {txt!r} matched {m_txt.group(0)!r}"
+                            )
+
+    return findings

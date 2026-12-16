@@ -98,7 +98,7 @@ class TopDutAdapter:
         """Release `rst_n` on `FallingEdge(dut.clk)` (SDF-safe) and optionally assert `ena`."""
         await FallingEdge(self.dut.clk)
         self.dut.rst_n.value = 1
-        if self.variant.name == "ishikai":
+        if self.variant.is_24track_macro:
             # Wait 2 clk edges for the 2-FF `rst_n_s0/s1` reset synchronizer to release cleanly.
             await ClockCycles(self.dut.clk, 2)
             await FallingEdge(self.dut.clk)
@@ -131,7 +131,7 @@ class TopDutAdapter:
         Returns at `tick_phase == 0` with `pcm == eval(t=0, target_track)` and `t == 1`, matching
         the exact post-Frame-0 alignment of `wait_core_ticks(SAMPLE_TICKS)`.
         """
-        assert self.variant.name == "ishikai"
+        assert self.variant.is_24track_macro
         target = target_track % 24
         if target == 0:
             await self.wait_core_ticks(SAMPLE_TICKS)
@@ -170,6 +170,8 @@ class TopDutAdapter:
         await FallingEdge(self.dut.clk)
         self.dut.t_reset.value = 0
         await self.wait_core_ticks(2 + SAMPLE_TICKS)
+
+    select_track_at_t0 = select_ishikai_track_at_t0
 
     def read_ua_msbs(self) -> list[int]:
         """Read DAC MSB bits directly from `dut.ua[4..]` (TT only; ISHI-KAI exposes `u_r2r`)."""
@@ -295,24 +297,24 @@ class TransportHarness:
             self.set_knobs_8b(tuple((p & 0xF) << 4 for p in params))  # type: ignore[arg-type]
 
     def set_knobs_8b(self, params_8b: tuple[int, int, int, int], needle: int | None = None) -> None:
-        assert self.variant.name == "ishikai"
+        assert self.variant.is_24track_macro
         self._params_8b = tuple(x & 0xFF for x in params_8b)  # type: ignore[assignment]
         if needle is not None:
             self._needle_8b = needle & 0xFF
         self.adc.set_codes([*self._params_8b, self._needle_8b])
 
     def set_needle(self, needle_8b: int) -> None:
-        assert self.variant.name == "ishikai"
+        assert self.variant.is_24track_macro
         self._needle_8b = needle_8b & 0xFF
         self.adc.set_codes([*self._params_8b, self._needle_8b])
 
     def set_adc_en(self, enabled: bool) -> None:
-        assert self.variant.name == "ishikai"
+        assert self.variant.is_24track_macro
         self._adc_en_val = bool(enabled)
         self.dut.adc_en.value = 1 if self._adc_en_val else 0
 
     def set_needle_en(self, enabled: bool) -> None:
-        assert self.variant.name == "ishikai"
+        assert self.variant.is_24track_macro
         self._needle_en_val = bool(enabled)
         self.dut.needle_en.value = 1 if self._needle_en_val else 0
 
@@ -369,7 +371,7 @@ class TransportHarness:
             else:
                 exp_dacs = [self._held_ishikai_pcm]
                 assert got_dacs == exp_dacs, (
-                    f"[ishikai] DAC mismatch (base_track={self.base_track}) "
+                    f"[{self.variant.name}] DAC mismatch (base_track={self.base_track}) "
                     f"at tick={self.tick} t=0x{self.t:08x}: got {got_dacs}, expected {exp_dacs}"
                 )
 
@@ -377,7 +379,7 @@ class TransportHarness:
 
             await RisingEdge(self.adapter.core_clk)
 
-            sync_armed = self.variant.name != "ishikai" or self._sync_arm_cnt == 3
+            sync_armed = (not self.variant.is_24track_macro) or self._sync_arm_cnt == 3
             step_rising = self._step_ff1 and not self._step_prev and sync_armed
             step_mode_now = self._mode_ff1
             t_rst_now = self._trst_ff1
@@ -389,7 +391,7 @@ class TransportHarness:
 
             sample_tick = (self.tick % 4) == 3
 
-            if self.variant.name == "ishikai":
+            if self.variant.is_24track_macro:
                 track_up_rising = self._track_up_ff1 and not self._track_up_prev and sync_armed
                 track_down_rising = (
                     self._track_down_ff1 and not self._track_down_prev and sync_armed
@@ -470,7 +472,7 @@ class TransportHarness:
 
 
 async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | None]:
-    """Capture held PCM sample(s) in one 4-tick 8 kHz frame (5 TT tracks or 1 active ISHI-KAI track)."""
+    """Capture held PCM sample(s) in one 4-tick 8 kHz frame (5 TT tracks or 1 active macro track)."""
     dut = adapter.dut
     variant = adapter.variant
     core_clk = adapter.core_clk
@@ -499,7 +501,7 @@ async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | No
         await RisingEdge(core_clk)
         return tracks, uo_byte
 
-    # ISHI-KAI 19-pad: single audio DAC (`ua[5]`) outputs the active selected track.
+    # 24-track 5V macro: single audio DAC (`ua[5]`) outputs the active selected track.
     await Timer(500, unit="ns")
     sample = adapter.dac.codes()[0]
     for _ in range(SAMPLE_TICKS):
@@ -532,7 +534,7 @@ async def capture_wav_tracks(
     uo_frames = bytearray()
     try:
         await adapter.release_reset(enable=True)
-        if variant.name == "ishikai":
+        if variant.is_24track_macro:
             await adapter.select_ishikai_track_at_t0(ishikai_track)
         else:
             # Skip Frame 0 (4 core ticks: tick 3 latches State.pcm = f(t=0)).
@@ -543,7 +545,7 @@ async def capture_wav_tracks(
                 await FallingEdge(dut.clk)
                 adapter.adc.set_codes(list(cv_events[sample_idx]))
             elif (
-                variant.name == "ishikai"
+                variant.is_24track_macro
                 and ishikai_cv_events_8b
                 and sample_idx in ishikai_cv_events_8b
             ):
@@ -631,7 +633,7 @@ async def capture_wav_tracks_ams(
     uo_frames = bytearray()
 
     await adapter.release_reset(enable=True)
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         await adapter.select_ishikai_track_at_t0(ishikai_track)
     else:
         await adapter.wait_core_ticks(SAMPLE_TICKS)

@@ -481,17 +481,20 @@ def update_base_track(
     return cur
 
 
-def eval_ishikai_track(
+def eval_track_24(
     t: int,
     track: int,
     adc_en: bool,
     params_8b: tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> int:
-    """Exact single-track reference matching `ishikai_megabytebeat::MegaBytebeatIshikai`."""
+    """Exact single-track reference for the 24-track 5.0 V anthology synthesizer."""
     idx = track % N_TRACKS_24
     if not adc_en:
         return eval_tracks_24_defaults(t)[idx]
     return eval_tracks_24_adc8b(t, 0b10, (0, 0, 0, 0), params_8b)[idx]
+
+
+eval_ishikai_track = eval_track_24
 
 
 # Variable grain-size table for ISHI-KAI `step_mode == 1` (samples @ 8 kHz; all multiples of 32).
