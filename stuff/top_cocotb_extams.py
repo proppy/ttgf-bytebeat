@@ -120,7 +120,7 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         out_nets=variant.dac_out_nets,
     )
     assert adc_ams is not None and dac_ams is not None, (
-        "[ishikai] AMS_NGSPICE=1 required: AdcAmsBridge/DacAmsBridge returned None"
+        f"[{variant.name}] AMS_NGSPICE=1 required: AdcAmsBridge/DacAmsBridge returned None"
     )
     mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams, max_sync_interval_ns=600.0)
     analog_vcd = OUTPUT_DIR / variant.name / f"analog_{suffix}_{sim_name}.vcd"
@@ -151,12 +151,14 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         max_err_lsb = 0.0
         for check_i in range(4):
             await Timer(10, unit="us")
-            assert int(dut.vdd_bb_hi_s.value) == 1
-            assert int(dut.vss_lo_s.value) == 0
+            for sig in variant.high_tie_outputs:
+                assert int(getattr(dut, sig).value) == 1, f"[{variant.name}] {sig} != 1"
+            for sig in variant.low_tie_outputs:
+                assert int(getattr(dut, sig).value) == 0, f"[{variant.name}] {sig} != 0"
             got_code = adapter.dac.codes()[0]
             exp_code = eval_ishikai_track((t_val - 1) & 0xFFFFFFFF, exp_track, True, cv8)
             assert got_code == exp_code, (
-                f"[ishikai] AMS check {check_i} t={t_val - 1}: got {got_code}, exp {exp_code}"
+                f"[{variant.name}] AMS check {check_i} t={t_val - 1}: got {got_code}, exp {exp_code}"
             )
             v_got = dac_ams.voltages()[0]
             v_lut = dac_luts[0][exp_code]
@@ -164,8 +166,10 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
             ideal_err = abs(v_got - exp_code * lsb) / lsb
             max_tran_vs_lut_lsb = max(max_tran_vs_lut_lsb, tran_err)
             max_err_lsb = max(max_err_lsb, ideal_err)
-            assert tran_err < 0.05, f"[ishikai] V_tran={v_got:.5f}V vs LUT={v_lut:.5f}V"
-            assert ideal_err < 0.5, f"[ishikai] V_tran={v_got:.4f}V vs ideal={exp_code * lsb:.4f}V"
+            assert tran_err < 0.05, f"[{variant.name}] V_tran={v_got:.5f}V vs LUT={v_lut:.5f}V"
+            assert ideal_err < 0.5, (
+                f"[{variant.name}] V_tran={v_got:.4f}V vs ideal={exp_code * lsb:.4f}V"
+            )
             for _ in range(SAMPLE_TICKS):
                 await RisingEdge(adapter.core_clk)
                 tick += 1
@@ -177,7 +181,7 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         assert adapter.adc.ladder_codes() == [0] * 5
         assert adapter.dac.codes() == [0]
         standby_mv = abs(dac_ams.voltages()[0]) * 1e3
-        assert standby_mv < 1.0, f"[ishikai] Standby V_spice={standby_mv:.3f} mV >= 1.0 mV"
+        assert standby_mv < 1.0, f"[{variant.name}] Standby V_spice={standby_mv:.3f} mV >= 1.0 mV"
 
         # Mid-stream rst_n=0 clamp < 1.0 mV
         await adapter.set_ena(1)
@@ -188,10 +192,10 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         assert adapter.adc.ladder_codes() == [0] * 5
         assert adapter.dac.codes() == [0]
         reset_mv = abs(dac_ams.voltages()[0]) * 1e3
-        assert reset_mv < 1.0, f"[ishikai] Reset V_spice={reset_mv:.3f} mV >= 1.0 mV"
+        assert reset_mv < 1.0, f"[{variant.name}] Reset V_spice={reset_mv:.3f} mV >= 1.0 mV"
 
         dut._log.info(
-            f"[ishikai] Mixed-signal ngspice AMS co-sim (5x 8b ADC + 1x DAC @ {dac_ams.vdd:.1f}V): "
+            f"[{variant.name}] Mixed-signal ngspice AMS co-sim (5x 8b ADC + 1x DAC @ {dac_ams.vdd:.1f}V): "
             f"max|V_tran - V_lut|={max_tran_vs_lut_lsb:.4f} LSB, "
             f"max|V_spice - V_ideal|={max_err_lsb:.4f} LSB, "
             f"standby={standby_mv:.3f} mV, reset={reset_mv:.3f} mV"
@@ -200,7 +204,7 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
         await mixed_ams.stop()
 
     assert analog_vcd.is_file() and analog_vcd.stat().st_size > 0, (
-        f"[ishikai] Expected non-empty analog VCD at {analog_vcd}"
+        f"[{variant.name}] Expected non-empty analog VCD at {analog_vcd}"
     )
 
 
@@ -208,7 +212,7 @@ async def _run_ishikai_mixed_signal_ams_end_to_end(dut, variant) -> None:
 async def cocotb_mixed_signal_ams_end_to_end(dut):
     """Live `MixedSignalAmsBridge` (ADC + DAC) end-to-end sweep, clamps, recovery & VCD."""
     variant = current_variant()
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         await _run_ishikai_mixed_signal_ams_end_to_end(dut, variant)
         return
 
@@ -460,7 +464,7 @@ async def cocotb_dac_ams_dc_vs_tran(dut, start: int, end: int):
     adapter.adc.start()
     try:
         await adapter.release_reset(enable=True)
-        if variant.name == "ishikai":
+        if variant.is_24track_macro:
             # Track 22 (dmm_ramp: t & 0xFF) exercises every DAC code across 0..255 cleanly.
             await adapter.select_ishikai_track_at_t0(22)
             await adapter.wait_frames(start)
@@ -548,7 +552,7 @@ async def cocotb_dac_ams_pvt(
     adapter.adc.start()
     try:
         await adapter.release_reset(enable=True)
-        if variant.name == "ishikai":
+        if variant.is_24track_macro:
             # Track 22 (dmm_ramp: t & 0xFF) crosses 127 -> 128 cleanly at frames 127 -> 128.
             await adapter.select_ishikai_track_at_t0(22)
             await adapter.wait_frames(start)
@@ -620,9 +624,9 @@ async def cocotb_adc_ams_pvt(
     """Verify BSIM3v3 + LVS/PEX ramp ADC trip linearity & live quantization across PVT."""
     variant = current_variant()
     spef_path = resolve_variant_spef(variant)
-    is_ishikai = variant.name == "ishikai"
-    adc_bits = 8 if is_ishikai else 4
-    adc_chs = 5 if is_ishikai else 4
+    is_macro_24 = variant.is_24track_macro
+    adc_bits = 8 if is_macro_24 else 4
+    adc_chs = 5 if is_macro_24 else 4
     adc_ams = AdcAmsBridge.create(
         dut,
         drive_handle=dut.ua_in,
@@ -634,8 +638,8 @@ async def cocotb_adc_ams_pvt(
         spef_path=spef_path,
         auto_spef=False,
         in_nets=variant.adc_in_nets,
-        max_sync_interval_ns=600.0 if is_ishikai else 5_000.0,
-        tran_step="1u" if is_ishikai else "2u",
+        max_sync_interval_ns=600.0 if is_macro_24 else 5_000.0,
+        tran_step="1u" if is_macro_24 else "2u",
         bits=adc_bits,
     )
     assert adc_ams is not None, (
@@ -652,7 +656,7 @@ async def cocotb_adc_ams_pvt(
         f"DNL={lin.max_dnl:.4f} (limit {max_dnl}), INL={lin.max_inl:.4f} (limit {max_inl})"
     )
 
-    if is_ishikai:
+    if is_macro_24:
         # 5x 8-bit ADC DC trip quantization verified across all 3 PVT corners (typical/ss/ff);
         # run live 5-channel transient sweep on typical (ss/ff DC trips + SPEF RC already proven).
         target_codes = [0x54, 0x14, 0x34, 0x24, 9]
@@ -681,14 +685,14 @@ async def cocotb_adc_ams_pvt(
                     tuple(target_codes[:4]),  # type: ignore[arg-type]
                 )
                 assert got == exp, (
-                    f"[ishikai {corner}/{rcorner} {vdd}V {temp}C] 8b ADC live sweep mismatch: "
+                    f"[{variant.name} {corner}/{rcorner} {vdd}V {temp}C] 8b ADC live sweep mismatch: "
                     f"got {got}, expected {exp} (codes={target_codes})"
                 )
             finally:
                 await adc_ams.stop()
 
         dut._log.info(
-            f"[ishikai] 8-bit ADC AMS PVT ({corner}/{rcorner} @ {vdd:.1f}V {temp:.0f}C, "
+            f"[{variant.name}] 8-bit ADC AMS PVT ({corner}/{rcorner} @ {vdd:.1f}V {temp:.0f}C, "
             f"ladder={adc_ams.r2r_spice.name}): Vtrip={trips[0]:.3f}..{trips[-1]:.3f}V, "
             f"max|DNL|={lin.max_dnl:.4f} LSB, max|INL|={lin.max_inl:.4f} LSB"
         )

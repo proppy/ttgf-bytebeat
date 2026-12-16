@@ -1,0 +1,496 @@
+name: chipathon
+
+on:
+  push:
+    paths:
+      - "chipathon/**"
+      - "!chipathon/**/*.md"
+      - "adc/**"
+      - "dac/**"
+      - "bytebeat/**"
+      - "stuff/**"
+      - "conftest.py"
+      - "pyproject.toml"
+      - ".github/workflows/chipathon.yaml"
+      - ".github/actions/xls-action/**"
+      - ".github/actions/setup-xls/**"
+      - ".github/actions/setup-klayout/**"
+      - ".github/actions/setup-magic/**"
+      - ".github/actions/setup-verilator/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  macro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Generate Verilog for megabytebeat (MegaBytebeatChipathon)
+        uses: ./.github/actions/xls-action
+        with:
+          dslx-path: chipathon/chipathon_megabytebeat.x
+          dslx-top: MegaBytebeatChipathon
+          dslx-search-path: adc:dac:bytebeat:chipathon
+          ir-path: gen/chipathon/megabytebeat.ir
+          opt-ir-path: gen/chipathon/megabytebeat.opt.ir
+          verilog-path: gen/chipathon/megabytebeat.v
+          verilog-module-name: megabytebeat
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 31250000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          ffi-fallback-delay-ps: 500
+          artifact-name: xls-generated-megabytebeat-chipathon
+
+      - name: Generate Verilog for clk_div (ClkDiv250)
+        uses: ./.github/actions/xls-action
+        with:
+          dslx-path: chipathon/clk_div.x
+          dslx-top: ClkDiv250
+          dslx-search-path: adc:dac:bytebeat:chipathon
+          ir-path: gen/chipathon/clk_div.ir
+          opt-ir-path: gen/chipathon/clk_div.opt.ir
+          verilog-path: gen/chipathon/clk_div.v
+          verilog-module-name: clk_div
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 125000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          artifact-name: xls-generated-clk-div-chipathon
+
+      - name: Generate Verilog for adc_ramp_8b (AdcRamp8b)
+        uses: ./.github/actions/xls-action
+        with:
+          dslx-path: adc/adc_ramp.x
+          dslx-top: AdcRamp8b
+          dslx-search-path: adc:dac:bytebeat:chipathon
+          ir-path: gen/chipathon/adc_ramp_8b.ir
+          opt-ir-path: gen/chipathon/adc_ramp_8b.opt.ir
+          verilog-path: gen/chipathon/adc_ramp_8b.v
+          verilog-module-name: adc_ramp_8b
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 3125000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          ffi-fallback-delay-ps: 500
+          artifact-name: xls-generated-adc-ramp-8b-chipathon
+
+      - name: Setup GF180MCU PDK (LibreLane 3.1)
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 18519922fbe66f4bb44388c662ab9bb1daa19f53
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup GF180MCU PDK (analog DRC/LVS/PEX)
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk_analog
+
+      - name: Setup KLayout
+        uses: ./.github/actions/setup-klayout
+
+      - name: Setup Magic
+        uses: ./.github/actions/setup-magic
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install ngspice, netgen-lvs & iverilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice netgen-lvs iverilog
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run Chipathon pre-PnR RTL tests (5x 8b ADC, 24 tracks, 1 DAC, 24 pad controls, /25 + /250 ICGs)
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest chipathon/test_chipathon_cocotb.py \
+            --junitxml=gen/results_chipathon_rtl.xml \
+            -v
+
+      - name: Run Chipathon SDC, placement, GDS audit & LVS contract tests
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+        run: uv run pytest -v chipathon/test_chipathon_contracts.py
+
+      - name: Build & verify ADC/DAC macros & generate Chipathon LibreLane config
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+        run: |
+          uv run python -m chipathon \
+            --verilog gen/chipathon/megabytebeat.v \
+            --adc8-verilog gen/chipathon/adc_ramp_8b.v \
+            --out gen/chipathon/config.yaml
+
+      - name: Harden MegaBytebeatChipathon (LibreLane Classic, 5.0 V VDD/VSS, 20-pad 5x 8b ADC + 1x DAC)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uvx --prerelease=allow --from "librelane==3.1.0rc1" librelane \
+            -m "$PDK_ROOT" \
+            -m "$PWD" \
+            --docker-no-tty \
+            --dockerized \
+            --pdk gf180mcuD \
+            --pdk-root "$PDK_ROOT" \
+            --manual-pdk \
+            --scl gf180mcu_fd_sc_mcu7t5v0 \
+            --save-views-to chipathon/final \
+            gen/chipathon/config.yaml
+
+      - name: Verify post-PnR 5x 8b ADC + 1x DAC routing parasitics in SPEF
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run python -m adc --bits 8 --check-spef chipathon/final/spef --channels 5 --in-nets ua[0],ua[1],ua[2],ua[3],ua[4]
+          uv run python -m dac --check-spef chipathon/final/spef --channels 1 --out-nets ua[5]
+
+      - name: Formal equivalence check (Kepler Formal post-PnR LEC & clk_div/input_sync/adc_ramp_8b RTL-to-Gate SEC)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run python -m stuff.formal lec \
+            --target chipathon \
+            --runs-dir gen/chipathon/runs \
+            --impl chipathon/final/nl/MegaBytebeatChipathon.nl.v \
+            --impl chipathon/final/pnl/MegaBytebeatChipathon.pnl.v \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_8b.lib \
+            --macro-lib gen/dac/r2r_ladder_8bit.lib \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top clk_div \
+            --rtl gen/chipathon/clk_div.v \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset reset:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=1 \
+            --param SUPPRESS_RESET_EDGE=1 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=0 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top adc_ramp_8b \
+            --rtl adc/sc_adc_ramp_1ch_8b.v \
+            --rtl gen/chipathon/adc_ramp_8b.v \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_8b.lib \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --dff-aligned \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage, validate Chipathon bundle (XR_ SPICE, GDS audit & zero-contamination gate)
+        run: |
+          uv run python -m chipathon.stage_bundle \
+            --repo-root . \
+            --final-dir chipathon/final \
+            --config gen/chipathon/config.yaml \
+            --out-dir chipathon/bundle \
+            --forbid ishikai \
+            --forbid vdd_bb \
+            --forbid bb_ \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Flattened zero-blackbox Netgen LVS verification (staged XR_ SPICE + .pnl.v)
+        run: |
+          uv run python -m chipathon.lvs_check \
+            --top MegaBytebeatChipathon \
+            --extracted-top-spice chipathon/bundle/final/spice/MegaBytebeatChipathon.spice \
+            --pnl-verilog chipathon/bundle/final/pnl/MegaBytebeatChipathon.pnl.v \
+            --staged-adc-spice chipathon/bundle/macros/adc/sc_adc_ramp_1ch_8b.spice \
+            --staged-dac-spice chipathon/bundle/macros/dac/r2r_ladder_8bit.lvs.spice \
+            --extracted-adc-spice gen/adc/sc_adc_ramp_1ch_8b.klayout.spice \
+            --extracted-dac-spice gen/dac/r2r_ladder_8bit.klayout.spice \
+            --pdk-root "${{ runner.temp }}/pdk" \
+            --work-dir gen/chipathon/lvs_flattened \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Standalone KLayout Chipathon DRC verification (all,-cup,-density,-dummy / FEOL+BEOL+Antenna)
+        run: |
+          mkdir -p gen/chipathon/klayout_drc
+          if [[ -f "${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/drc/gf180mcu.drc" ]]; then
+            klayout -zz -r "${{ runner.temp }}/pdk/gf180mcuD/libs.tech/klayout/drc/gf180mcu.drc" \
+              -rd input="$PWD/chipathon/bundle/final/gds/MegaBytebeatChipathon.gds" \
+              -rd topcell=MegaBytebeatChipathon \
+              -rd report="$PWD/gen/chipathon/klayout_drc/MegaBytebeatChipathon.lyrdb" \
+              -rd decks=all,-cup,-density,-dummy
+            uv run python -c '
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("gen/chipathon/klayout_drc/MegaBytebeatChipathon.lyrdb").getroot()
+          items = root.findall(".//items/item")
+          print(f"KLayout Chipathon DRC items: {len(items)}")
+          sys.exit(0 if len(items) == 0 else 1)
+          '
+          else
+            uv run python "${{ runner.temp }}/pdk_analog/gf180mcuD/libs.tech/klayout/drc/run_drc.py" \
+              --path="$PWD/chipathon/bundle/final/gds/MegaBytebeatChipathon.gds" \
+              --topcell=MegaBytebeatChipathon \
+              --variant=D \
+              --antenna \
+              --run_dir="$PWD/gen/chipathon/klayout_drc" | tee gen/chipathon/klayout_drc/drc.log
+            grep -q "GDS has no DRC violations" gen/chipathon/klayout_drc/drc.log
+          fi
+
+      - name: Upload Chipathon macro bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-megabytebeat-macro
+          path: chipathon/bundle
+
+      - name: Upload LibreLane signoff reports (STA, IR-drop CSVs, Netgen LVS)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-signoff-reports
+          if-no-files-found: warn
+          path: |
+            gen/chipathon/runs/*/reports/**
+            gen/chipathon/runs/*/*-openroad-stapostpnr/**/*.rpt
+            gen/chipathon/runs/*/*-openroad-irdropreport/net-*.csv
+            gen/chipathon/runs/*/*-netgen-lvs/reports/*
+            gen/chipathon/lvs_flattened/*.out
+
+      - name: Upload post-PnR artifacts for parallel GL & AMS jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-postpnr
+          path: |
+            gen/chipathon/megabytebeat.v
+            gen/chipathon/clk_div.v
+            gen/chipathon/adc_ramp_8b.v
+            gen/adc/sc_adc_ramp_1ch_8b.spice
+            gen/adc/sc_adc_ramp_1ch_8b.pex.spice
+            gen/dac/r2r_ladder_8bit.spice
+            gen/dac/r2r_ladder_8bit.lvs.spice
+            gen/dac/r2r_ladder_8bit.pex.spice
+            chipathon/final/nl/MegaBytebeatChipathon.nl.v
+            chipathon/final/pnl/MegaBytebeatChipathon.pnl.v
+            chipathon/final/spef/**/*.spef
+            chipathon/final/sdf/max_ss_125C_4v50/*.sdf
+            chipathon/final/sdf/min_ff_n40C_5v50/*.sdf
+
+  gl_test:
+    needs: macro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download post-PnR artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: chipathon-postpnr
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 18519922fbe66f4bb44388c662ab9bb1daa19f53
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install Icarus Verilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run Chipathon post-PnR Verilator GL tests (MegaBytebeatChipathon.nl.v)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: verilator
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: chipathon/final/nl/MegaBytebeatChipathon.nl.v
+        run: |
+          uv run pytest chipathon/test_chipathon_cocotb.py \
+            --junitxml=gen/results_chipathon_gl_verilator.xml \
+            -v
+
+      - name: Run Chipathon post-PnR 4-state Icarus GL & SDF GL (MegaBytebeatChipathon.pnl.v, max_ss & min_ff)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: icarus
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: chipathon/final/pnl/MegaBytebeatChipathon.pnl.v
+        run: |
+          uv run pytest chipathon/test_chipathon_cocotb.py \
+            -k "reset or mixed_signal or transport or ties_and_div250 or track_needle_grain" \
+            --junitxml=gen/results_chipathon_gl_icarus.xml \
+            -v
+          SDF_FILE="$PWD/chipathon/final/sdf/max_ss_125C_4v50/MegaBytebeatChipathon__max_ss_125C_4v50.sdf" \
+            SDF_TIMING=max \
+            uv run pytest chipathon/test_chipathon_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_chipathon_sdf_max.xml \
+            -v
+          SDF_FILE="$PWD/chipathon/final/sdf/min_ff_n40C_5v50/MegaBytebeatChipathon__min_ff_n40C_5v50.sdf" \
+            SDF_TIMING=min \
+            uv run pytest chipathon/test_chipathon_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_chipathon_sdf_min.xml \
+            -v
+
+      - name: Upload Chipathon GL WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-gl-wav-outputs
+          path: gen/output/chipathon
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results*.xml"
+
+  ams_test:
+    needs: macro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download post-PnR artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: chipathon-postpnr
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install ngspice and libngspice0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice libngspice0
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run Chipathon post-PnR GL + 5V cocotbext-ams + WAV verification (post-PnR SPEF)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: verilator
+          AMS_NGSPICE: "1"
+          GL_NETLIST: chipathon/final/nl/MegaBytebeatChipathon.nl.v
+          SPEF_FILE: chipathon/final/spef
+          WAVES: "0"
+        run: |
+          uv run pytest chipathon/test_chipathon_cocotb_extams.py \
+            --junitxml=gen/results_chipathon_ams.xml \
+            -v
+
+      - name: Upload Chipathon WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-wav-outputs
+          path: gen/output/chipathon
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results*.xml"
+
+  dieshot:
+    needs: macro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Download Chipathon macro bundle artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: chipathon-megabytebeat-macro
+          path: chipathon/bundle
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Render high-contrast GF180MCU silicon die shot PNG
+        run: |
+          uv run python -m chipathon.dieshot \
+            --gds chipathon/bundle/final/gds/MegaBytebeatChipathon.gds \
+            --out gen/render/MegaBytebeatChipathon-dieshot.png \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Chipathon die shot artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: chipathon-dieshot
+          path: gen/render/MegaBytebeatChipathon-dieshot.png

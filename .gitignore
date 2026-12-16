@@ -13,6 +13,8 @@ results.xml
 uv.lock
 ishikai/final/
 ishikai/bundle/
+chipathon/final/
+chipathon/bundle/
 **/__pycache__/
 .agents/teamwork/
 *~

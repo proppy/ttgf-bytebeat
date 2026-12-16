@@ -51,7 +51,7 @@ async def cocotb_render_and_verify_wav(dut):
     )
 
     out_dir = OUTPUT_DIR / variant.name
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         golden_buf = bytearray(
             eval_ishikai_track(t, ishikai_track, False) for t in range(num_samples)
         )
@@ -61,10 +61,10 @@ async def cocotb_render_and_verify_wav(dut):
         write_wav(golden_wav, bytes(golden_buf))
         write_wav(dac_wav, bytes(captured[0]))
         assert filecmp.cmp(dac_wav, golden_wav, shallow=False), (
-            f"[ishikai] {dac_wav.name} differs from {golden_wav.name} ({num_samples} samples)"
+            f"[{variant.name}] {dac_wav.name} differs from {golden_wav.name} ({num_samples} samples)"
         )
         dut._log.info(
-            f"[ishikai] Verified track {stem} digital WAV x {num_samples} samples "
+            f"[{variant.name}] Verified track {stem} digital WAV x {num_samples} samples "
             f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz, {suffix}) -> {out_dir}"
         )
         return
@@ -107,7 +107,7 @@ async def cocotb_render_and_verify_param_sweep_wav(dut):
     variant = current_variant()
     suffix = sim_suffix()
 
-    if variant.name == "ishikai":
+    if variant.is_24track_macro:
         # 8-bit ADC sweep is 256 gclk_adc ticks (~6.4 audio frames); dwell 16 frames per step
         # and verify settled frames on Track 2 (untitleddroid) against eval_ishikai_track.
         from cocotb.triggers import FallingEdge, RisingEdge, Timer
@@ -149,7 +149,8 @@ async def cocotb_render_and_verify_param_sweep_wav(dut):
                     t_sample = (t_cur - 1) & 0xFFFFFFFF
                     exp = eval_ishikai_track(t_sample, track, True, cv8)
                     assert sample == exp, (
-                        f"[ishikai] param-sweep step={step_idx} t={t_sample}: got {sample}, exp {exp}"
+                        f"[{variant.name}] param-sweep step={step_idx} t={t_sample}: "
+                        f"got {sample}, exp {exp}"
                     )
                     captured_buf.append(sample)
                     golden_buf.append(exp)
@@ -170,7 +171,7 @@ async def cocotb_render_and_verify_param_sweep_wav(dut):
         assert filecmp.cmp(dac_wav, golden_wav, shallow=False)
         assert bytes(captured_buf) != bytes(static_buf)
         dut._log.info(
-            f"[ishikai] Verified param-sweep digital WAV ({stem}, {len(steps_8b)}x 8-bit CV steps, "
+            f"[{variant.name}] Verified param-sweep digital WAV ({stem}, {len(steps_8b)}x 8-bit CV steps, "
             f"{len(captured_buf)} settled samples, {suffix}) -> {out_dir}"
         )
         return
