@@ -142,6 +142,9 @@ def test_config_yaml_dont_touch_regex_and_clean_verilog_files() -> None:
     assert cfg["CORE_AREA"] == [30, 30, 866.0, 730.48]
     assert cfg["DESIGN_REPAIR_BUFFER_OUTPUT_PORTS"] is False
     assert cfg["ERROR_ON_MAGIC_DRC"] is True
+    assert "gf180mcu_fd_sc_mcu7t5v0__nor3_1" in cfg["EXTRA_EXCLUDED_CELLS"]
+    assert cfg["DESIGN_REPAIR_MAX_SLEW_PCT"] >= cfg["GRT_DESIGN_REPAIR_MAX_SLEW_PCT"]
+    assert cfg["DESIGN_REPAIR_MAX_CAP_PCT"] >= cfg["GRT_DESIGN_REPAIR_MAX_CAP_PCT"]
     assert all("xls_fifo_wrapper" not in f for f in cfg["VERILOG_FILES"])
     assert any("sc_r2r_dac_8bit.v" in f for f in cfg["VERILOG_FILES"])
 
@@ -552,6 +555,16 @@ def test_lvs_check_pnl_to_spice_and_strip_stubs() -> None:
     assert ".subckt r2r_ladder_8bit" not in stripped
     assert ".subckt MegaBytebeatChipathon" in stripped
 
+    # Verify FET model alignment between 06v0 (analog PDK) and 05v0 (LibreLane 3.1 PDK)
+    kl_06 = "XM1 d g s b nfet_06v0 W=1u L=0.6u\nXM2 d g s b pfet_06v0 W=1u L=0.5u\n"
+    ref_05 = "X_M1 VSS a b VPW nfet_05v0 W=1u L=0.6u\n"
+    ref_06 = "X_M1 VSS a b VPW nfet_06v0 W=1u L=0.6u\n"
+    aligned_05 = lvs_check.align_fet_models(kl_06, ref_05)
+    assert "nfet_05v0" in aligned_05 and "pfet_05v0" in aligned_05 and "06v0" not in aligned_05
+    assert lvs_check.align_fet_models(kl_06, ref_06) == kl_06
+    aligned_06 = lvs_check.align_fet_models(aligned_05, ref_06)
+    assert aligned_06 == kl_06
+
 
 def test_chipathon_dieshot_render_and_workflow_wiring(tmp_path: Path) -> None:
     """Verify `chipathon.dieshot` renders a valid PNG and `.github/workflows/chipathon.yaml` is wired cleanly."""
@@ -579,4 +592,14 @@ def test_chipathon_dieshot_render_and_workflow_wiring(tmp_path: Path) -> None:
     assert "chipathon.stage_bundle" in wf_text
     assert "--forbid" in wf_text
     assert "chipathon.lvs_check" in wf_text
-    assert chip.find_forbidden_strings([CHIPATHON_DIR], ()) == []
+    assert "-rd metal_top=11K" in wf_text and "-rd run_mode=deep" in wf_text
+
+    # Guard against forbidden legacy tokens leaking into chipathon/ or bundled shared sources
+    forbid_tokens = tuple(re.findall(r"--forbid\s+(\S+)", wf_text))
+    assert len(forbid_tokens) >= 3
+    tracked_bundled_srcs = [
+        REPO_ROOT / rel_src
+        for rel_src, _ in stage_bundle.REQUIRED_SRC_FILES
+        if not rel_src.startswith("gen/")
+    ]
+    assert chip.find_forbidden_strings([CHIPATHON_DIR, *tracked_bundled_srcs], forbid_tokens) == []

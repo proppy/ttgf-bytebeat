@@ -75,6 +75,19 @@ def strip_empty_subckts(spice_text: str, drop_cells: set[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+def align_fet_models(spice_text: str, reference_spice_text: str) -> str:
+    """Align 5V/6V FET model names (`nfet_05v0`/`pfet_05v0` vs `nfet_06v0`/`pfet_06v0`) to PDK SPICE."""
+    if re.search(r"\bnfet_05v0\b", reference_spice_text) and re.search(
+        r"\b(?:nfet|pfet)_06v0\b", spice_text
+    ):
+        return re.sub(r"\b(nfet|pfet)_06v0\b", r"\1_05v0", spice_text)
+    if re.search(r"\bnfet_06v0\b", reference_spice_text) and re.search(
+        r"\b(?:nfet|pfet)_05v0\b", spice_text
+    ):
+        return re.sub(r"\b(nfet|pfet)_05v0\b", r"\1_06v0", spice_text)
+    return spice_text
+
+
 def _expand_verilog_expr(expr: str) -> list[str]:
     """Expand a Verilog port connection expression (scalar or `{a, b, ...}` concat) into net names."""
     s = expr.strip()
@@ -261,8 +274,10 @@ def verify_flattened_lvs(
     work_abs.mkdir(parents=True, exist_ok=True)
 
     # Parse exact subcircuit pin orders from PDK stdcells + staged analog XR_ SPICE files.
+    sc_spice_text = sc_spice.read_text(encoding="utf-8", errors="replace")
     subckt_pins: dict[str, list[str]] = {}
-    for sp in (sc_spice, staged_adc_spice, staged_dac_spice):
+    subckt_pins.update(parse_spice_subckts(sc_spice_text))
+    for sp in (staged_adc_spice, staged_dac_spice):
         subckt_pins.update(parse_spice_subckts(sp.read_text(encoding="utf-8", errors="replace")))
 
     top_ext_text = extracted_top_spice.read_text(encoding="utf-8", errors="replace")
@@ -270,6 +285,15 @@ def verify_flattened_lvs(
     if top_module not in top_subckts:
         raise RuntimeError(f"{extracted_top_spice} missing .subckt {top_module}")
     top_ports = top_subckts[top_module]
+
+    # Align extracted analog FET model names (`nfet_05v0`/`pfet_05v0` vs `nfet_06v0`/`pfet_06v0`)
+    # to the active PDK stdcell SPICE so flattened Netgen LVS works across both PDK snapshots.
+    ext_adc_text = align_fet_models(
+        extracted_adc_spice.read_text(encoding="utf-8", errors="replace"),
+        sc_spice_text,
+    )
+    ext_adc_prepared = work_abs / "sc_adc_ramp_1ch_8b.extracted.lvs.spice"
+    ext_adc_prepared.write_text(ext_adc_text, encoding="utf-8")
 
     # Ensure extracted DAC SPICE uses `.GLOBAL VSS` and exact 10-pin `.SUBCKT r2r_ladder_8bit`
     ext_dac_text = extracted_dac_spice.read_text(encoding="utf-8", errors="replace")
@@ -295,7 +319,7 @@ def verify_flattened_lvs(
                 f"* Flattened layout netlist for {top_module}",
                 ".GLOBAL VSS",
                 f'.include "{sc_spice.resolve()}"',
-                f'.include "{extracted_adc_spice.resolve()}"',
+                f'.include "{ext_adc_prepared.resolve()}"',
                 f'.include "{ext_dac_prepared.resolve()}"',
                 f'.include "{stripped_top.resolve()}"',
                 "",

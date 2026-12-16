@@ -249,6 +249,11 @@ jobs:
               -rd input="$PWD/chipathon/bundle/final/gds/MegaBytebeatChipathon.gds" \
               -rd topcell=MegaBytebeatChipathon \
               -rd report="$PWD/gen/chipathon/klayout_drc/MegaBytebeatChipathon.lyrdb" \
+              -rd metal_top=11K \
+              -rd metal_level=5LM \
+              -rd mim_option=B \
+              -rd run_mode=deep \
+              -rd thr=4 \
               -rd decks=all,-cup,-density,-dummy
             uv run python -c '
           import sys, xml.etree.ElementTree as ET

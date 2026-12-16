@@ -15,7 +15,7 @@
 // Target specializations compose `adc_ramp::AdcState<u32:4, HYSTERESIS>` and
 // `MegaBytebeatState` with their own parameter adapters and DAC/output muxes:
 //   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): 5 tracks, 2 muxed DACs, `uo_s`/`uio_s`, Modes 5..7.
-//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): 24 tracks, 8 DACs, `Side`, `AdcMode`.
+//   - 5.0 V 24-track macro targets: 24 tracks, 1V/Oct track needle, grain control, 8-bit ADCs & DAC.
 
 #![feature(explicit_state_access)]
 

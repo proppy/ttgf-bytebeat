@@ -141,6 +141,7 @@ EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__oai211_1
   - gf180mcu_fd_sc_mcu7t5v0__oai211_2
   - gf180mcu_fd_sc_mcu7t5v0__oai211_4
+  - gf180mcu_fd_sc_mcu7t5v0__nor3_1
   - gf180mcu_fd_sc_mcu7t5v0__clkbuf_3
 
 # Placement / routing tuning (sized against slow corner with calibrated per-corner OpenRCX wire RC)
@@ -157,8 +158,8 @@ CLOCK_WIRE_RC_LAYERS:
   - Metal4
 MAX_CAPACITANCE_CONSTRAINT: 0.5
 DEFAULT_CORNER: nom_ss_125C_4v50
-DESIGN_REPAIR_MAX_SLEW_PCT: 25
-DESIGN_REPAIR_MAX_CAP_PCT: 15
+DESIGN_REPAIR_MAX_SLEW_PCT: 35
+DESIGN_REPAIR_MAX_CAP_PCT: 20
 RUN_POST_GRT_DESIGN_REPAIR: True
 RUN_POST_GRT_RESIZER_TIMING: True
 GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 35

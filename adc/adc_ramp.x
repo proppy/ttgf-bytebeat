@@ -7,11 +7,11 @@
 //     used in `tt_megabytebeat.x` at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh),
 //     instantiates 4x `sc_adc_ramp_1ch_4b`.
 //   - 4-bit hysteresis (`AdcState<u32:4, true>` / `AdcRamp<u32:4, true>`, 54 FFs: 29 sweep + 16 committed
-//     + 9 hyst): used in `ishikai_megabytebeat.x` at 32.000 kHz.
+//     + 9 hyst): used in 32.000 kHz 4-bit hysteresis targets.
 //   - 8-bit hysteresis (`AdcState<u32:8, true>` / `AdcRamp<u32:8, true>` via `AdcRamp8b`, 90 FFs:
 //     49 sweep + 32 committed + 9 hyst): clocked on `gclk_adc` (320.000 kHz = 8.000 MHz / 25 ->
-//     256-step sweep = 1.250 kHz refresh) in ISHI-KAI, instantiates 4x `sc_adc_ramp_1ch_8b` with
-//     synchronous state reset on `!en`.
+//     256-step sweep = 1.250 kHz refresh) in 5.0 V 24-track macro targets, instantiates 4x
+//     `sc_adc_ramp_1ch_8b` with synchronous state reset on `!en`.
 //
 // Each channel's combinational comparator (`sc_adc_ramp_1ch_{4,8}b.cmp`) feeds a single capture FF
 // (`AdcState.cmp_q[i]`) and settles for a full tick before fanning out to `done[i]` and `vals[i]`,
