@@ -1,13 +1,14 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// IEEE SSCS Chipathon 2026 5.0 V 20-pad mixed-signal bytebeat synthesizer
-// (`MegaBytebeatChipathon`): - Spawns pure-digital `megabytebeat::MegaBytebeat<24, true, 1, true>`
-//   over a zero-depth cut-through channel (`chan<u8[1], u32:0>`), inheriting the 24-track
-//     anthology, 1V/Oct Track Needle transpose, variable-grain transport, and `/4` 8.000 kHz sample
-//     strobe. - Stitches 1x 8-bit poly R-2R DAC (`dac::r2r_dac_bank<1>`, `ua[5]`) with standby
-//   gating (`en_r`).
+// IEEE SSCS Chipathon 2026 5.0 V 20-pad mixed-signal bytebeat synthesizer (`MegaBytebeatChipathon`):
+//   - Spawns pure-digital `megabytebeat::MegaBytebeat<24, true, 1, true>` over a zero-depth
+//     cut-through channel (`#[channel(depth=0, bypass=true)]`), inheriting the 24-track anthology,
+//     1V/Oct Track Needle transpose, variable-grain transport, and `/4` 8.000 kHz sample strobe.
+//   - Stitches 1x 8-bit poly R-2R DAC (`dac::r2r_dac_bank<1>`, `ua[5]`) with standby gating
+//     (`en_r`).
 
+#![feature(channel_attributes)]
 #![feature(explicit_state_access)]
 
 import bytebeat;
@@ -33,7 +34,7 @@ impl MegaBytebeatChipathon {
          t_rst_r: chan<bool> in, adc_en_r: chan<bool> in, needle_en_r: chan<bool> in,
          params_8b_r: chan<u40> in, track_cmd_r: chan<u2> in, grain_cmd_r: chan<u2> in,
          pcm_s: chan<u8> out, dac_s: chan<u1[N_DAC]> out) -> Self {
-        let (pcm_tx, pcm_rx) = chan<u8[N_DAC], u32:0>("pcm");
+        let (pcm_tx, pcm_rx) = #[channel(depth=0, bypass=true)] chan<u8[N_DAC]>("pcm");
         megabytebeat::MegaBytebeat<N_TRACKS, true, N_DAC, true>::new(
             step_r, step_mode_r, t_rst_r, adc_en_r, needle_en_r, params_8b_r, track_cmd_r,
             grain_cmd_r, pcm_tx).spawn();

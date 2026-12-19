@@ -19,6 +19,7 @@
 //   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): 5 tracks, 4-bit ADCs, 2 muxed DACs, Modes 5..7.
 //   - 5.0 V 24-track macro targets: spawn `MegaBytebeat<24, true, 1, true>` + 1x R-2R DAC.
 
+#![feature(channel_attributes)]
 #![feature(explicit_state_access)]
 
 import std;
@@ -357,7 +358,7 @@ impl MegaBytebeat24 {
         (step_r: chan<bool> in, step_mode_r: chan<bool> in, t_rst_r: chan<bool> in,
          adc_en_r: chan<bool> in, needle_en_r: chan<bool> in, params_8b_r: chan<u40> in,
          track_cmd_r: chan<u2> in, grain_cmd_r: chan<u2> in, pcm_s: chan<u8> out) -> Self {
-        let (pcm_tx, pcm_rx) = chan<u8[1], u32:0>("pcm");
+        let (pcm_tx, pcm_rx) = #[channel(depth=0, bypass=true)] chan<u8[1]>("pcm");
         MegaBytebeat<N_TRACKS_24, true, u32:1, true>::new(
             step_r, step_mode_r, t_rst_r, adc_en_r, needle_en_r, params_8b_r, track_cmd_r,
             grain_cmd_r, pcm_tx).spawn();
