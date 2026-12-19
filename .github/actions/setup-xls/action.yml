@@ -33,7 +33,7 @@ runs:
         REPO="${{ inputs.xls-repo }}"
         VER="${{ inputs.xls-version }}"
         REPO="${REPO:-proppy/xls}"
-        VER="${VER:-v0.0.0-11384-gead16df43}"
+        VER="${VER:-v0.0.0-11548-g75eff4349}"
         DIR="${RUNNER_TEMP}/xls-${VER}-linux-x64"
         echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
         echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -66,7 +66,11 @@ runs:
             | tar xzf - -C "${RUNNER_TEMP}"
         fi
         STDLIB="${XLS_DIR}/xls/dslx/stdlib"
-        LIBXLS="${XLS_DIR}/lib/libxls.so"
+        if [ -f "${XLS_DIR}/libxls.so" ]; then
+          LIBXLS="${XLS_DIR}/libxls.so"
+        else
+          LIBXLS="${XLS_DIR}/lib/libxls.so"
+        fi
         echo "${XLS_DIR}" >> "$GITHUB_PATH"
         echo "XLS_DIR=${XLS_DIR}" >> "$GITHUB_ENV"
         echo "XLS_STDLIB_PATH=${STDLIB}" >> "$GITHUB_ENV"
