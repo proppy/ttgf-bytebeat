@@ -134,6 +134,8 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
         "--reset_data_path=true",
         "--flop_inputs=false",
         "--flop_outputs=false",
+        "--fifo_module=",
+        "--materialize_internal_fifos=true",
         "--use_system_verilog=false",
         f"--output_verilog_path={sv_file}",
     ]

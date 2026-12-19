@@ -68,7 +68,6 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("gen/chipathon/clk_div.v", "clk_div.v"),
     ("dac/dac.x", "dac.x"),
     ("stuff/input_sync.v", "input_sync.v"),
-    ("stuff/xls_fifo_wrapper.v", "xls_fifo_wrapper.v"),
     ("chipathon/chipathon_megabytebeat.x", "chipathon_megabytebeat.x"),
     ("bytebeat/megabytebeat.x", "megabytebeat.x"),
     ("gen/chipathon/megabytebeat.ir", "megabytebeat.ir"),

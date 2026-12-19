@@ -314,7 +314,6 @@ def _build_verilator_cosim_so(
             (ISHIKAI_DIR / "test_cosim_tb.v").read_text(encoding="utf-8"),
             macro_sv,
             (STUFF_DIR / "input_sync.v").read_text(encoding="utf-8"),
-            (STUFF_DIR / "xls_fifo_wrapper.v").read_text(encoding="utf-8"),
             clk_div_src,
             adc8_v.read_text(encoding="utf-8"),
             core_v.read_text(encoding="utf-8"),

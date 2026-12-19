@@ -11,7 +11,6 @@ VERILOG_FILES:
   - dir::../gen/chipathon/adc_ramp_8b.v
   - dir::../gen/chipathon/clk_div.v
   - dir::../stuff/input_sync.v
-  - dir::../stuff/xls_fifo_wrapper.v
   - dir::../gen/chipathon/megabytebeat.v
   - dir::../dac/sc_r2r_dac_8bit.v
   - dir::MegaBytebeatChipathon.sv

@@ -145,7 +145,7 @@ def test_config_yaml_dont_touch_regex_and_clean_verilog_files() -> None:
     assert "gf180mcu_fd_sc_mcu7t5v0__nor3_1" in cfg["EXTRA_EXCLUDED_CELLS"]
     assert cfg["DESIGN_REPAIR_MAX_SLEW_PCT"] >= cfg["GRT_DESIGN_REPAIR_MAX_SLEW_PCT"]
     assert cfg["DESIGN_REPAIR_MAX_CAP_PCT"] >= cfg["GRT_DESIGN_REPAIR_MAX_CAP_PCT"]
-    assert any("xls_fifo_wrapper.v" in f for f in cfg["VERILOG_FILES"])
+    assert all("xls_fifo_wrapper" not in f for f in cfg["VERILOG_FILES"])
     assert any("sc_r2r_dac_8bit.v" in f for f in cfg["VERILOG_FILES"])
 
     rx = re.compile(cfg["RSZ_DONT_TOUCH_RX"])
