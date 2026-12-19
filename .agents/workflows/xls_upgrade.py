@@ -14,13 +14,21 @@ import shutil
 import subprocess
 import tempfile
 
-DSLX_PATH = "adc:dac:bytebeat:ttgf:ishikai"
+DSLX_PATH = "adc:dac:bytebeat:ttgf:ishikai:chipathon"
 TARGETS = [
     ("TT", "ttgf/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
     (
         "ISHIKAI",
         "ishikai/ishikai_megabytebeat.x",
         "MegaBytebeatIshikai",
+        "31250000",
+        "gf180mcu_5v0",
+        "500",
+    ),
+    (
+        "CHIPATHON",
+        "chipathon/chipathon_megabytebeat.x",
+        "MegaBytebeatChipathon",
         "31250000",
         "gf180mcu_5v0",
         "500",
@@ -102,7 +110,14 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
     )
     ir_file = out_dir / f"{name}.ir"
     ir_file.write_text(ir_text, encoding="utf-8")
-    _, opt_text = await _run_proc([str(xls_dir / "opt_main"), str(ir_file)])
+    _, opt_text = await _run_proc(
+        [
+            str(xls_dir / "opt_main"),
+            f"--delay_model={delay_model}",
+            f"--area_model={delay_model}",
+            str(ir_file),
+        ]
+    )
     opt_file = out_dir / f"{name}.opt.ir"
     opt_file.write_text(opt_text, encoding="utf-8")
 
@@ -117,6 +132,8 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
         "--reset_active_low=false",
         "--reset_asynchronous=false",
         "--reset_data_path=true",
+        "--flop_inputs=false",
+        "--flop_outputs=false",
         "--use_system_verilog=false",
         f"--output_verilog_path={sv_file}",
     ]
@@ -181,7 +198,9 @@ log("Changelog highlights:", changelog)
 phase("Deterministic DSLX & IR-JIT Verification")
 stdlib_new = str(new_dir / "xls/dslx/stdlib")
 dslx_files = [
-    p for d in ("adc", "dac", "bytebeat", "ttgf", "ishikai") for p in sorted(Path(d).glob("*.x"))
+    p
+    for d in ("adc", "dac", "bytebeat", "ttgf", "ishikai", "chipathon")
+    for p in sorted(Path(d).glob("*.x"))
 ]
 for f in dslx_files:
     subprocess.run(
@@ -198,7 +217,10 @@ for f in dslx_files:
 
 env = dict(os.environ)
 env["PATH"] = f"{new_dir}:{env.get('PATH', '')}"
-env["LIBXLS_PATH"] = str(new_dir / "lib/libxls.so")
+libxls_new = new_dir / "libxls.so"
+if not libxls_new.is_file():
+    libxls_new = new_dir / "lib/libxls.so"
+env["LIBXLS_PATH"] = str(libxls_new)
 env["XLS_STDLIB_PATH"] = stdlib_new
 try:
     subprocess.run(

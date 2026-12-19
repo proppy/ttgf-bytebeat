@@ -124,6 +124,8 @@ runs:
           --clock_period_ps="${{ inputs.clock-period-ps }}"
           --delay_model="${{ inputs.delay-model }}"
           --reset="${{ inputs.verilog-reset-signal-name }}"
+          --flop_inputs=false
+          --flop_outputs=false
           --fifo_module="${{ inputs.fifo-module }}"
           --output_schedule_path="${{ inputs.opt-ir-path }}.sched"
           --output_schedule_ir_path="${{ inputs.opt-ir-path }}.sched.ir"

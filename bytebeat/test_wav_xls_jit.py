@@ -3,7 +3,7 @@
 """Lowering-integrity WAV tests (`model <-> ir-jit`) via `libxls.so` C API (`ctypes`).
 
 Compiles `bytebeat/bytebeat.x` (`__bytebeat__all_samples`) through XLS's DSLX -> IR -> LLVM JIT
-pipeline via `lib/libxls.so` bundled in the `proppy/xls` release archive and asserts bit-exact
+pipeline via `libxls.so` bundled in the `proppy/xls` release archive and asserts bit-exact
 parity against the Python reference model (`bytebeat/formulas.py`) across:
   - 24 tracks x 8,000 samples (1.000 s @ 8 kHz) at default `INIT_PARAMS` -> `gen/output/dslx/`
   - 24 tracks x 256 samples across 16 diverse `(a, b, c, d)` knob combinations
@@ -58,9 +58,10 @@ def _find_libxls() -> Path | None:
         xls_dir = Path(interp).resolve().parent
         candidates.extend(
             [
+                xls_dir / "libxls.so",
+                xls_dir / "libxls.dylib",
                 xls_dir / "lib/libxls.so",
                 xls_dir / "lib/libxls.dylib",
-                xls_dir / "libxls.so",
             ]
         )
     for xls_dir in sorted(
@@ -68,7 +69,14 @@ def _find_libxls() -> Path | None:
         key=lambda p: xls_version_key(p.name),
         reverse=True,
     ):
-        candidates.extend([xls_dir / "lib/libxls.so", xls_dir / "lib/libxls.dylib"])
+        candidates.extend(
+            [
+                xls_dir / "libxls.so",
+                xls_dir / "libxls.dylib",
+                xls_dir / "lib/libxls.so",
+                xls_dir / "lib/libxls.dylib",
+            ]
+        )
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
