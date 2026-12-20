@@ -19,7 +19,6 @@
 //   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): 5 tracks, 4-bit ADCs, 2 muxed DACs, Modes 5..7.
 //   - 5.0 V 24-track macro targets: spawn `MegaBytebeat<24, true, 1, true>` + 1x R-2R DAC.
 
-#![feature(channel_attributes)]
 #![feature(explicit_state_access)]
 
 import std;
@@ -323,28 +322,7 @@ impl MegaBytebeat {
 
 // Concrete non-parametric 24-track single-voice top alias (for direct CLI `--top=MegaBytebeat24` /
 // Wasm AOT).
-pub proc MegaBytebeat24 {
-    pcm_in: chan<u8[1]> in,
-    pcm_s: chan<u8> out,
-}
-
-impl MegaBytebeat24 {
-    pub fn new
-        (step_r: chan<bool> in, step_mode_r: chan<bool> in, t_rst_r: chan<bool> in,
-         adc_en_r: chan<bool> in, needle_en_r: chan<bool> in, params_8b_r: chan<u40> in,
-         track_cmd_r: chan<u2> in, grain_cmd_r: chan<u2> in, pcm_s: chan<u8> out) -> Self {
-        let (pcm_tx, pcm_rx) = #[channel(depth=0, bypass=true)] chan<u8[1]>("pcm");
-        MegaBytebeat<N_TRACKS_24, true, u32:1, true>::new(
-            step_r, step_mode_r, t_rst_r, adc_en_r, needle_en_r, params_8b_r, track_cmd_r,
-            grain_cmd_r, pcm_tx).spawn();
-        Self { pcm_in: pcm_rx, pcm_s }
-    }
-
-    fn next(self) {
-        let (tok, pcm_arr) = recv(join(), self.pcm_in);
-        send(tok, self.pcm_s, pcm_arr[0]);
-    }
-}
+pub type MegaBytebeat24 = MegaBytebeat<N_TRACKS_24, true, u32:1, true>;
 
 type State24 = MegaBytebeatState<N_TRACKS_24, true, u32:1, true>;
 
@@ -519,7 +497,7 @@ proc MegaBytebeat24TrackAndNeedleProcTest {
     params_8b_s: chan<u40> out,
     track_cmd_s: chan<u2> out,
     grain_cmd_s: chan<u2> out,
-    pcm_r: chan<u8> in,
+    pcm_r: chan<u8[1]> in,
 }
 
 impl MegaBytebeat24TrackAndNeedleProcTest {
@@ -532,7 +510,7 @@ impl MegaBytebeat24TrackAndNeedleProcTest {
         let (params_8b_s, params_8b_r) = chan<u40>("params_8b");
         let (track_cmd_s, track_cmd_r) = chan<u2>("track_cmd");
         let (grain_cmd_s, grain_cmd_r) = chan<u2>("grain_cmd");
-        let (pcm_s, pcm_r) = chan<u8>("pcm");
+        let (pcm_s, pcm_r) = chan<u8[1]>("pcm");
         MegaBytebeat24::new(
             step_r, step_mode_r, t_rst_r, adc_en_r, needle_en_r, params_8b_r, track_cmd_r,
             grain_cmd_r, pcm_s).spawn();
@@ -563,7 +541,11 @@ impl MegaBytebeat24TrackAndNeedleProcTest {
             let tok = send(tok, self.track_cmd_s, tcmd);
             let tok = send(tok, self.grain_cmd_s, GrainCmd::HOLD as u2);
             let (tok, pcm) = recv(tok, self.pcm_r);
-            if tick == u32:12 { assert_eq(pcm, sample_for(u32:2, false, p_cv, u5:1)); } else { () };
+            if tick == u32:12 {
+                assert_eq(pcm[0], sample_for(u32:2, false, p_cv, u5:1));
+            } else {
+                ()
+            };
             tok
         }(join());
 
@@ -577,7 +559,11 @@ impl MegaBytebeat24TrackAndNeedleProcTest {
             let tok = send(tok, self.track_cmd_s, TrackCmd::HOLD as u2);
             let tok = send(tok, self.grain_cmd_s, GrainCmd::HOLD as u2);
             let (tok, pcm) = recv(tok, self.pcm_r);
-            if i == u32:4 { assert_eq(pcm, sample_for(u32:5, true, p_cv, u5:13)); } else { () };
+            if i == u32:4 {
+                assert_eq(pcm[0], sample_for(u32:5, true, p_cv, u5:13));
+            } else {
+                ()
+            };
             tok
         }(tok);
         send(tok, self.terminator, true);
