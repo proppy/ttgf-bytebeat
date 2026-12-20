@@ -43,58 +43,6 @@ pub enum TrackCmd : u2 {
     RESET = 3,
 }
 
-pub fn update_base_track<N_TRACKS: u32 = {N_TRACKS_24}, W: u32 = {std::clog2<u32:32>(N_TRACKS)}>
-    (sel: uN[W], cmd: TrackCmd) -> uN[W] {
-    let last = (N_TRACKS - u32:1) as uN[W];
-    match cmd {
-        TrackCmd::HOLD => sel,
-        TrackCmd::UP => if sel >= last { uN[W]:0 } else { sel + uN[W]:1 },
-        TrackCmd::DOWN => if sel == uN[W]:0 { last } else { sel - uN[W]:1 },
-        TrackCmd::RESET => uN[W]:0,
-    }
-}
-
-// Centered 1V/Oct semitone quantization across 0..5 V (60 semitones, 83.33 mV/semitone):
-// maps 8-bit ADC code `0..255` -> `0..60` so each semitone sits dead-center in a +-41.7 mV window.
-pub fn needle_semitone(adc_8b: u8) -> u6 { (((adc_8b as u14) * u14:60 + u14:128) >> u14:8) as u6 }
-
-// Branchless `x % 24` for `x: u6` (`0..63`, zero hardware divider).
-pub fn mod24_u6(x: u6) -> u5 {
-    if x >= u6:48 {
-        (x - u6:48) as u5
-    } else if x >= u6:24 {
-        (x - u6:24) as u5
-    } else {
-        x as u5
-    }
-}
-
-// Resolve active track (`0..23`):
-//   - `needle_en == false`: digital `base_track` only
-//   - `needle_en == true`:  1V/Oct quantized needle added as transpose offset modulo 24
-pub fn resolve_track(base: u5, needle_en: bool, needle_8b: u8) -> u5 {
-    if needle_en {
-        let needle_mod = mod24_u6(needle_semitone(needle_8b));
-        mod24_u6((base as u6) + (needle_mod as u6))
-    } else {
-        base
-    }
-}
-
-// Resolve per-track parameters: fixed canonical defaults (`adc_en == false`) or live 8-bit CV
-// (`true`).
-pub fn track_params_for(adc_en: bool, params_cv: u32) -> bytebeat::TrackParams24 {
-    if adc_en { bytebeat::broadcast_8b(params_cv) } else { bytebeat::default_track_params() }
-}
-
-// Pure reference helper evaluating the single selected track `0..23` for `(t, adc_en, params_cv,
-// track)`.
-pub fn sample_for(t: u32, adc_en: bool, params_cv: u32, track: u5) -> u8 {
-    let tp = track_params_for(adc_en, params_cv);
-    let all = bytebeat::all_samples_with_tracks(t, tp);
-    all[track]
-}
-
 // 8-step musical grain-size lookup table for `step_mode` (`grain_sel: u3`, reset default = 3 ->
 // 256). All 8 entries are monotonic multiples of 32 (max 1792 < 2048 -> fits in `u11`):
 //   0:   64 (  8 ms, 125.0 Hz B2)
@@ -111,7 +59,8 @@ pub const GRAIN_LENS: u11[8] = u11[8]:[
 ];
 
 // Exhaustive 2-bit grain-size control command (decoded from synchronized `grain_up` /
-// `grain_down`):   - `HOLD`  (0): hold current `grain_sel`
+// `grain_down`):
+//   - `HOLD`  (0): hold current `grain_sel`
 //   - `UP`    (1): saturating increment (`grain_sel + 1`, clamped at 7)
 //   - `DOWN`  (2): saturating decrement (`grain_sel - 1`, clamped at 0)
 //   - `RESET` (3): both inputs high (or simultaneous rising edges) -> snap immediately to `3` (256)
@@ -122,80 +71,13 @@ pub enum GrainCmd : u2 {
     RESET = 3,
 }
 
-pub fn grain_len(sel: u3) -> u11 { GRAIN_LENS[sel] }
-
-pub fn update_grain_sel(sel: u3, cmd: GrainCmd) -> u3 {
-    match cmd {
-        GrainCmd::HOLD => sel,
-        GrainCmd::UP => if sel < u3:7 { sel + u3:1 } else { u3:7 },
-        GrainCmd::DOWN => if sel > u3:0 { sel - u3:1 } else { u3:0 },
-        GrainCmd::RESET => GRAIN_SEL_DEFAULT,
-    }
-}
-
-// Evaluate `N_TRACKS` canonical 4-bit bytebeat formulas at phase `t` and packed knobs
-// `packed_params`.
-pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
-    bytebeat::samples<N_TRACKS>(t, packed_params)
-}
-
-// Advance phase counter `t = t_grain: u24 ++ t_osc: u8` (`GRAIN_CTRL == false`):
-//   - `t_rst`: active-HIGH soft reset (`t = 0`) without touching ADCs or DACs.
-//   - `step_mode == false` (free-run): natural `t + 1` on `sample_tick` (low-byte overflow carries
-//   into grain). - `step_mode == true` (external step / freeze): low byte `t[0+:u8]` wraps freely
-//   (in-place 256-sample grain drone) while upper 24-bit grain index `t[8+:u24]` advances `+1` on
-//     each `step_rising` pulse     (edge-detected upstream in `input_sync`).
-pub fn advance_t
-    (t: u32, sample_tick: bool, step_rising: bool, step_mode: bool, t_rst: bool) -> u32 {
-    if t_rst {
-        u32:0
-    } else if step_mode {
-        let grain = t[8+:u24] + (step_rising as u24);
-        let osc = t[0+:u8] + (sample_tick as u8);
-        grain ++ osc
-    } else {
-        t + (sample_tick as u32)
-    }
-}
-
-// Advance variable-grain phase `(grain_base, grain_off, grain_sel)` (`GRAIN_CTRL == true`):
-//   - `grain_cmd` updates `grain_sel: u3` (reset default = 3 -> 256 samples, saturating 0..7,
-//     `GrainCmd::RESET` snaps immediately to 3).
-//   - `t_rst`: resets `(grain_base, grain_off)` to `(0, 0)` while preserving `grain_sel`.
-//   - `step_mode == false` (free-run): `grain_base` tracks `t_eff + sample_tick` with `grain_off =
-//   0`     so entering or leaving `step_mode` is seamless with zero phase discontinuity.
-//   - `step_mode == true`: `grain_off` loops `[0 .. grain_len - 1]` around `grain_base`
-//     (`t_eff = grain_base + grain_off`); `step_rising` advances `grain_base += grain_len`
-//     and resets `grain_off = 0` (contiguous slice stepping; `+256` at default `grain_sel = 3`).
-pub fn advance_grain
-    (grain_base: u32, grain_off: u11, grain_sel: u3, sample_tick: bool, step_rising: bool,
-     step_mode: bool, t_rst: bool, grain_cmd: GrainCmd) -> (u32, u11, u3) {
-    let next_sel = update_grain_sel(grain_sel, grain_cmd);
-    let len = grain_len(next_sel);
-    let t_eff = grain_base + (grain_off as u32);
-    if t_rst {
-        (u32:0, u11:0, next_sel)
-    } else if step_mode {
-        if step_rising {
-            (grain_base + (len as u32), u11:0, next_sel)
-        } else if sample_tick {
-            let next_off = if (grain_off + u11:1) >= len { u11:0 } else { grain_off + u11:1 };
-            (grain_base, next_off, next_sel)
-        } else {
-            let next_off = if grain_off >= len { u11:0 } else { grain_off };
-            (grain_base, next_off, next_sel)
-        }
-    } else {
-        (t_eff + (sample_tick as u32), u11:0, next_sel)
-    }
-}
-
 // Target-agnostic bytebeat synthesizer state:
-//   - Free-running `/4` 8 kHz audio strobe (`sample_cnt: u2`) and 32-bit transport phase (`t:
-//   u32`). - Optional variable-grain state (`grain_off`, `grain_sel`), dead-state eliminated when
-//   `!GRAIN_CTRL`. - Optional track-stepper state (`base_track`), dead-state eliminated when
-//   `!TRACK_CTRL`. - Registered `pcm: u8[N_OUT]` output frame (`N_OUT = N_TRACKS` for multi-track
-//   parallel outputs; `N_OUT = 1` for single-voice 24-track targets and standalone Wasm -> 61 FFs).
+//   - Free-running `/4` 8 kHz audio strobe (`sample_cnt: u2`) and 32-bit transport phase (`t: u32`).
+//   - Optional variable-grain state (`grain_off`, `grain_sel`), dead-state eliminated when
+//     `!GRAIN_CTRL`.
+//   - Optional track-stepper state (`base_track`), dead-state eliminated when `!TRACK_CTRL`.
+//   - Registered `pcm: u8[N_OUT]` output frame (`N_OUT = N_TRACKS` for multi-track parallel
+//     outputs; `N_OUT = 1` for single-voice 24-track targets and standalone Wasm -> 61 FFs).
 pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool = {false}, N_OUT: u32 = {N_TRACKS},
                              TRACK_CTRL: bool = {false},
                              TRACK_W: u32 = {std::clog2<u32:32>(N_TRACKS)}> {
@@ -205,6 +87,21 @@ pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool = {false}, N_OUT: u
     grain_sel: u3,
     base_track: uN[TRACK_W],
     pcm: u8[N_OUT],
+}
+
+// Centered 1V/Oct semitone quantization across 0..5 V (60 semitones, 83.33 mV/semitone):
+// maps 8-bit ADC code `0..255` -> `0..60` so each semitone sits dead-center in a +-41.7 mV window.
+pub fn needle_semitone(adc_8b: u8) -> u6 { (((adc_8b as u14) * u14:60 + u14:128) >> u14:8) as u6 }
+
+// Branchless `x % 24` for `x: u6` (`0..63`, zero hardware divider).
+fn mod24_u6(x: u6) -> u5 {
+    if x >= u6:48 {
+        (x - u6:48) as u5
+    } else if x >= u6:24 {
+        (x - u6:24) as u5
+    } else {
+        x as u5
+    }
 }
 
 impl MegaBytebeatState {
@@ -219,35 +116,119 @@ impl MegaBytebeatState {
         }
     }
 
-    pub fn step_full
+    pub fn grain_len(self) -> u11 { GRAIN_LENS[self.grain_sel] }
+
+    pub fn next_grain_sel(self, cmd: GrainCmd) -> u3 {
+        let sel = self.grain_sel;
+        match cmd {
+            GrainCmd::HOLD => sel,
+            GrainCmd::UP => if sel < u3:7 { sel + u3:1 } else { u3:7 },
+            GrainCmd::DOWN => if sel > u3:0 { sel - u3:1 } else { u3:0 },
+            GrainCmd::RESET => GRAIN_SEL_DEFAULT,
+        }
+    }
+
+    pub fn next_base_track(self, cmd: TrackCmd) -> uN[TRACK_W] {
+        let sel = self.base_track;
+        let last = (N_TRACKS - u32:1) as uN[TRACK_W];
+        match cmd {
+            TrackCmd::HOLD => sel,
+            TrackCmd::UP => if sel >= last { uN[TRACK_W]:0 } else { sel + uN[TRACK_W]:1 },
+            TrackCmd::DOWN => if sel == uN[TRACK_W]:0 { last } else { sel - uN[TRACK_W]:1 },
+            TrackCmd::RESET => uN[TRACK_W]:0,
+        }
+    }
+
+    // Resolve active track (`0..23`) from `self.base_track`:
+    //   - `needle_en == false`: digital `base_track` only
+    //   - `needle_en == true`:  1V/Oct quantized needle added as transpose offset modulo 24
+    pub fn resolve_track(self, needle_en: bool, needle_8b: u8) -> u5 {
+        let base = self.base_track as u5;
+        if needle_en {
+            let needle_mod = mod24_u6(needle_semitone(needle_8b));
+            mod24_u6((base as u6) + (needle_mod as u6))
+        } else {
+            base
+        }
+    }
+
+    // Advance phase counter `t = t_grain: u24 ++ t_osc: u8` (`GRAIN_CTRL == false`):
+    //   - `t_rst`: active-HIGH soft reset (`t = 0`) without touching ADCs or DACs.
+    //   - `step_mode == false` (free-run): natural `t + 1` on `sample_tick`.
+    //   - `step_mode == true` (external step / freeze): low byte `t[0+:u8]` wraps freely (256-sample
+    //     grain drone) while upper 24-bit grain index `t[8+:u24]` advances `+1` on `step_rising`.
+    pub fn advance_t
+        (self, sample_tick: bool, step_rising: bool, step_mode: bool, t_rst: bool) -> u32 {
+        if t_rst {
+            u32:0
+        } else if step_mode {
+            let grain = self.t[8+:u24] + (step_rising as u24);
+            let osc = self.t[0+:u8] + (sample_tick as u8);
+            grain ++ osc
+        } else {
+            self.t + (sample_tick as u32)
+        }
+    }
+
+    // Advance variable-grain phase `(grain_base, grain_off, grain_sel)` (`GRAIN_CTRL == true`):
+    //   - `grain_cmd` updates `grain_sel: u3` (reset default = 3 -> 256 samples, saturating 0..7,
+    //     `GrainCmd::RESET` snaps immediately to 3).
+    //   - `t_rst`: resets `(grain_base, grain_off)` to `(0, 0)` while preserving `grain_sel`.
+    //   - `step_mode == false` (free-run): `grain_base` tracks `t_eff + sample_tick` with
+    //     `grain_off = 0` so entering or leaving `step_mode` is seamless.
+    //   - `step_mode == true`: `grain_off` loops `[0 .. grain_len - 1]` around `grain_base`
+    //     (`t_eff = grain_base + grain_off`); `step_rising` advances `grain_base += grain_len`
+    //     and resets `grain_off = 0`.
+    pub fn advance_grain
+        (self, sample_tick: bool, step_rising: bool, step_mode: bool, t_rst: bool,
+         grain_cmd: GrainCmd) -> (u32, u11, u3) {
+        let next_sel = self.next_grain_sel(grain_cmd);
+        let len = GRAIN_LENS[next_sel];
+        let t_eff = self.t + (self.grain_off as u32);
+        if t_rst {
+            (u32:0, u11:0, next_sel)
+        } else if step_mode {
+            if step_rising {
+                (self.t + (len as u32), u11:0, next_sel)
+            } else if sample_tick {
+                let next_off =
+                    if (self.grain_off + u11:1) >= len { u11:0 } else { self.grain_off + u11:1 };
+                (self.t, next_off, next_sel)
+            } else {
+                let next_off = if self.grain_off >= len { u11:0 } else { self.grain_off };
+                (self.t, next_off, next_sel)
+            }
+        } else {
+            (t_eff + (sample_tick as u32), u11:0, next_sel)
+        }
+    }
+
+    pub fn step
         (self, tp: bytebeat::TrackParams24, needle_en: bool, needle_8b: u8, step_rising: bool,
-         step_mode: bool, t_rst: bool, track_cmd: TrackCmd, grain_cmd: GrainCmd, override_en: bool,
-         override_pcm: u8[N_OUT]) -> (Self, u8[N_OUT]) {
+         step_mode: bool, t_rst: bool, track_cmd: TrackCmd, grain_cmd: GrainCmd)
+        -> (Self, u8[N_OUT]) {
         let sample_tick = self.sample_cnt == u2:3;
         let next_base_track = const if TRACK_CTRL {
-            update_base_track<N_TRACKS, TRACK_W>(self.base_track, track_cmd)
+            self.next_base_track(track_cmd)
         } else {
             uN[TRACK_W]:0
         };
         let t_eff = const if GRAIN_CTRL { self.t + (self.grain_off as u32) } else { self.t };
         let synth_pcm: u8[N_OUT] = const if TRACK_CTRL {
-            let active_track = resolve_track(next_base_track as u5, needle_en, needle_8b);
+            let st_track = MegaBytebeatState<N_TRACKS, GRAIN_CTRL, N_OUT, TRACK_CTRL, TRACK_W> {
+                base_track: next_base_track, ..self
+            };
+            let active_track = st_track.resolve_track(needle_en, needle_8b);
             let all = bytebeat::samples_with_tracks<N_TRACKS>(t_eff, tp);
             u8[N_OUT]:[all[active_track], ...]
         } else {
             bytebeat::samples_with_tracks<N_OUT>(t_eff, tp)
         };
-        let frame_pcm = if override_en { override_pcm } else { synth_pcm };
-        let next_pcm = if sample_tick { frame_pcm } else { self.pcm };
+        let next_pcm = if sample_tick { synth_pcm } else { self.pcm };
         let (next_t, next_grain_off, next_grain_sel) = const if GRAIN_CTRL {
-            advance_grain(
-                self.t, self.grain_off, self.grain_sel, sample_tick, step_rising, step_mode, t_rst,
-                grain_cmd)
+            self.advance_grain(sample_tick, step_rising, step_mode, t_rst, grain_cmd)
         } else {
-            (
-                advance_t(self.t, sample_tick, step_rising, step_mode, t_rst), u11:0,
-                GRAIN_SEL_DEFAULT,
-            )
+            (self.advance_t(sample_tick, step_rising, step_mode, t_rst), u11:0, GRAIN_SEL_DEFAULT)
         };
         (
             MegaBytebeatState<N_TRACKS, GRAIN_CTRL, N_OUT, TRACK_CTRL, TRACK_W> {
@@ -260,30 +241,17 @@ impl MegaBytebeatState {
             }, self.pcm,
         )
     }
+}
 
-    pub fn step_with_override
-        (self, tp: bytebeat::TrackParams24, step_rising: bool, step_mode: bool, t_rst: bool,
-         grain_cmd: GrainCmd, override_en: bool, override_pcm: u8[N_OUT]) -> (Self, u8[N_OUT]) {
-        self.step_full(
-            tp, false, u8:0, step_rising, step_mode, t_rst, TrackCmd::HOLD, grain_cmd, override_en,
-            override_pcm)
-    }
+// Pure reference helpers for unit & proc tests.
+pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
+    bytebeat::samples<N_TRACKS>(t, packed_params)
+}
 
-    pub fn step
-        (self, tp: bytebeat::TrackParams24, step_rising: bool, step_mode: bool, t_rst: bool,
-         grain_cmd: GrainCmd) -> (Self, u8[N_OUT]) {
-        self.step_with_override(
-            tp, step_rising, step_mode, t_rst, grain_cmd, false, u8[N_OUT]:[u8:0, ...])
-    }
-
-    pub fn step_voice
-        (self, adc_en: bool, needle_en: bool, params_8b: u40, step_rising: bool, step_mode: bool,
-         t_rst: bool, track_cmd: TrackCmd, grain_cmd: GrainCmd) -> (Self, u8[N_OUT]) {
-        let tp = track_params_for(adc_en, params_8b[0+:u32]);
-        self.step_full(
-            tp, needle_en, params_8b[32+:u8], step_rising, step_mode, t_rst, track_cmd, grain_cmd,
-            false, u8[N_OUT]:[u8:0, ...])
-    }
+pub fn sample_for(t: u32, adc_en: bool, params_cv: u32, track: u5) -> u8 {
+    let tp = if adc_en { bytebeat::broadcast_8b(params_cv) } else { bytebeat::default_track_params() };
+    let all = bytebeat::all_samples_with_tracks(t, tp);
+    all[track]
 }
 
 // Target-agnostic pure-digital synthesizer proc (zero ADC/DAC FFI):
@@ -337,9 +305,14 @@ impl MegaBytebeat {
         let (tok_gc, grain_cmd_raw) = recv(join(), self.grain_cmd_r);
         let tok = join(tok_st, tok_sm, tok_tr, tok_ae, tok_ne, tok_p, tok_tc, tok_gc);
 
-        let (next_state, pcm_out) = state.step_voice(
-            adc_en, needle_en, params_8b, step_rising, step_mode, t_rst, track_cmd_raw as TrackCmd,
-            grain_cmd_raw as GrainCmd);
+        let tp = if adc_en {
+            bytebeat::broadcast_8b(params_8b[0+:u32])
+        } else {
+            bytebeat::default_track_params()
+        };
+        let (next_state, pcm_out) = state.step(
+            tp, needle_en, params_8b[32+:u8], step_rising, step_mode, t_rst,
+            track_cmd_raw as TrackCmd, grain_cmd_raw as GrainCmd);
 
         send(tok, self.pcm_s, pcm_out);
         write(self.state, next_state);
@@ -371,16 +344,25 @@ impl MegaBytebeat24 {
     }
 }
 
+type State24 =
+    MegaBytebeatState<N_TRACKS_24, true, u32:1, true, {std::clog2<u32:32>(N_TRACKS_24)}>;
+
+fn state_t(t: u32) -> State24 { State24 { t, ..State24::new() } }
+fn state_track(base_track: u5) -> State24 { State24 { base_track, ..State24::new() } }
+fn state_grain(t: u32, grain_off: u11, grain_sel: u3) -> State24 {
+    State24 { t, grain_off, grain_sel, ..State24::new() }
+}
+
 #[test]
 fn megabytebeat_advance_t_free_run_test() {
     // Free-run (step_mode=false): bit-exact sequential t = 0..512 via natural low-byte overflow.
     let t = for (i, t): (u32, u32) in u32:0..u32:512 {
         assert_eq(t, i);
-        advance_t(t, true, false, false, false)
+        state_t(t).advance_t(true, false, false, false)
     }(u32:0);
     assert_eq(t, u32:512);
     // Without sample_tick, free-run holds t unchanged even if step_rising is asserted.
-    assert_eq(advance_t(t, false, true, false, false), u32:512);
+    assert_eq(state_t(t).advance_t(false, true, false, false), u32:512);
 }
 
 #[test]
@@ -388,7 +370,7 @@ fn megabytebeat_advance_t_freeze_test() {
     // Step mode (step_mode=true, step_rising=false): holds grain=2 while low byte loops 0..255.
     let t = for (i, t): (u32, u32) in u32:0..u32:300 {
         assert_eq(t, (u32:2 << u32:8) | (i & u32:0xff));
-        advance_t(t, true, false, true, false)
+        state_t(t).advance_t(true, false, true, false)
     }(u32:2 << u32:8);
     assert_eq(t[8+:u24], u24:2);
     assert_eq(t[0+:u8], u8:44);
@@ -398,15 +380,15 @@ fn megabytebeat_advance_t_freeze_test() {
 fn megabytebeat_advance_t_step_rising_test() {
     // Each step_rising pulse increments grain +1 independently of sample_tick.
     let t0 = (u32:2 << u32:8) | u32:44;
-    let t1 = advance_t(t0, false, true, true, false);
+    let t1 = state_t(t0).advance_t(false, true, true, false);
     assert_eq(t1[8+:u24], u24:3);
     assert_eq(t1[0+:u8], u8:44);
 
-    let t2 = advance_t(t1, true, false, true, false);
+    let t2 = state_t(t1).advance_t(true, false, true, false);
     assert_eq(t2[8+:u24], u24:3);
     assert_eq(t2[0+:u8], u8:45);
 
-    let t3 = advance_t(t2, true, true, true, false);
+    let t3 = state_t(t2).advance_t(true, true, true, false);
     assert_eq(t3[8+:u24], u24:4);
     assert_eq(t3[0+:u8], u8:46);
 }
@@ -415,11 +397,11 @@ fn megabytebeat_advance_t_step_rising_test() {
 fn megabytebeat_advance_t_reset_test() {
     // Active-HIGH t_rst resets t = 0 and holds t = 0 while asserted; release resumes from 0.
     let t0 = (u32:4 << u32:8) | u32:45;
-    let t1 = advance_t(t0, true, true, true, true);
+    let t1 = state_t(t0).advance_t(true, true, true, true);
     assert_eq(t1, u32:0);
-    let t2 = advance_t(t1, true, false, false, true);
+    let t2 = state_t(t1).advance_t(true, false, false, true);
     assert_eq(t2, u32:0);
-    let t3 = advance_t(t2, true, false, false, false);
+    let t3 = state_t(t2).advance_t(true, false, false, false);
     assert_eq(t3, u32:1);
 }
 
@@ -445,7 +427,8 @@ fn megabytebeat_state_sample_tick_cadence_and_registered_pcm_test() {
     let (st, held) =
         for (i, (st, held)): (u32, (MegaBytebeatState<5, false>, u8[5])) in u32:0..u32:20 {
             let sample_tick = (i % u32:4) == u32:3;
-            let (next_st, got) = st.step(tp, false, false, false, GrainCmd::HOLD);
+            let (next_st, got) =
+                st.step(tp, false, u8:0, false, false, false, TrackCmd::HOLD, GrainCmd::HOLD);
             assert_eq(got, held);
             let next_held = if sample_tick { samples<u32:5>(i / u32:4, u16:0x0a2a) } else { held };
             (next_st, next_held)
@@ -455,7 +438,8 @@ fn megabytebeat_state_sample_tick_cadence_and_registered_pcm_test() {
     assert_eq(st.pcm, samples<u32:5>(u32:4, u16:0x0a2a));
     // Soft t_rst clears `t` without disturbing free-running `/4` sample_cnt phase; output is still
     // held.
-    let (st_rst, got_rst) = st.step(tp, false, false, true, GrainCmd::HOLD);
+    let (st_rst, got_rst) =
+        st.step(tp, false, u8:0, false, false, true, TrackCmd::HOLD, GrainCmd::HOLD);
     assert_eq(got_rst, held);
     assert_eq(st_rst.sample_cnt, u2:1);
     assert_eq(st_rst.t, u32:0);
@@ -463,13 +447,13 @@ fn megabytebeat_state_sample_tick_cadence_and_registered_pcm_test() {
 
 #[test]
 fn update_base_track_wrap_and_reset_test() {
-    assert_eq(update_base_track<N_TRACKS_24>(u5:0, TrackCmd::HOLD), u5:0);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:0, TrackCmd::UP), u5:1);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:22, TrackCmd::UP), u5:23);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:23, TrackCmd::UP), u5:0);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:0, TrackCmd::DOWN), u5:23);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:1, TrackCmd::DOWN), u5:0);
-    assert_eq(update_base_track<N_TRACKS_24>(u5:17, TrackCmd::RESET), u5:0);
+    assert_eq(state_track(u5:0).next_base_track(TrackCmd::HOLD), u5:0);
+    assert_eq(state_track(u5:0).next_base_track(TrackCmd::UP), u5:1);
+    assert_eq(state_track(u5:22).next_base_track(TrackCmd::UP), u5:23);
+    assert_eq(state_track(u5:23).next_base_track(TrackCmd::UP), u5:0);
+    assert_eq(state_track(u5:0).next_base_track(TrackCmd::DOWN), u5:23);
+    assert_eq(state_track(u5:1).next_base_track(TrackCmd::DOWN), u5:0);
+    assert_eq(state_track(u5:17).next_base_track(TrackCmd::RESET), u5:0);
 }
 
 #[test]
@@ -477,23 +461,23 @@ fn needle_1voct_semitone_and_mod24_test() {
     for (n, _): (u32, ()) in u32:0..u32:24 {
         let ideal_code = ((n * u32:255 + u32:30) / u32:60) as u8;
         assert_eq(needle_semitone(ideal_code), n as u6);
-        assert_eq(resolve_track(u5:0, true, ideal_code), n as u5);
+        assert_eq(state_track(u5:0).resolve_track(true, ideal_code), n as u5);
         if ideal_code > u8:0 {
-            assert_eq(resolve_track(u5:0, true, ideal_code - u8:1), n as u5);
+            assert_eq(state_track(u5:0).resolve_track(true, ideal_code - u8:1), n as u5);
         } else {
             ()
         };
-        assert_eq(resolve_track(u5:0, true, ideal_code + u8:1), n as u5);
+        assert_eq(state_track(u5:0).resolve_track(true, ideal_code + u8:1), n as u5);
     }(());
 
-    assert_eq(resolve_track(u5:0, true, u8:102), u5:0);
-    assert_eq(resolve_track(u5:0, true, u8:153), u5:12);
-    assert_eq(resolve_track(u5:0, true, u8:204), u5:0);
-    assert_eq(resolve_track(u5:0, true, u8:255), u5:12);
+    assert_eq(state_track(u5:0).resolve_track(true, u8:102), u5:0);
+    assert_eq(state_track(u5:0).resolve_track(true, u8:153), u5:12);
+    assert_eq(state_track(u5:0).resolve_track(true, u8:204), u5:0);
+    assert_eq(state_track(u5:0).resolve_track(true, u8:255), u5:12);
 
-    assert_eq(resolve_track(u5:5, false, u8:51), u5:5);
-    assert_eq(resolve_track(u5:5, true, u8:51), u5:17);
-    assert_eq(resolve_track(u5:20, true, u8:51), u5:8);
+    assert_eq(state_track(u5:5).resolve_track(false, u8:51), u5:5);
+    assert_eq(state_track(u5:5).resolve_track(true, u8:51), u5:17);
+    assert_eq(state_track(u5:20).resolve_track(true, u8:51), u5:8);
 }
 
 #[test]
@@ -602,20 +586,24 @@ impl MegaBytebeat24TrackAndNeedleProcTest {
 #[test]
 fn grain_len_table_invariants_test() {
     assert_eq(GRAIN_SEL_DEFAULT, u3:3);
-    assert_eq(grain_len(GRAIN_SEL_DEFAULT), u11:256);
-    assert_eq(grain_len(u3:0), u11:64);
-    assert_eq(grain_len(u3:1), u11:96);
-    assert_eq(grain_len(u3:2), u11:192);
-    assert_eq(grain_len(u3:3), u11:256);
-    assert_eq(grain_len(u3:4), u11:384);
-    assert_eq(grain_len(u3:5), u11:768);
-    assert_eq(grain_len(u3:6), u11:1280);
-    assert_eq(grain_len(u3:7), u11:1792);
+    assert_eq(State24::new().grain_len(), u11:256);
+    assert_eq(state_grain(u32:0, u11:0, u3:0).grain_len(), u11:64);
+    assert_eq(state_grain(u32:0, u11:0, u3:1).grain_len(), u11:96);
+    assert_eq(state_grain(u32:0, u11:0, u3:2).grain_len(), u11:192);
+    assert_eq(state_grain(u32:0, u11:0, u3:3).grain_len(), u11:256);
+    assert_eq(state_grain(u32:0, u11:0, u3:4).grain_len(), u11:384);
+    assert_eq(state_grain(u32:0, u11:0, u3:5).grain_len(), u11:768);
+    assert_eq(state_grain(u32:0, u11:0, u3:6).grain_len(), u11:1280);
+    assert_eq(state_grain(u32:0, u11:0, u3:7).grain_len(), u11:1792);
     // Strictly monotonic and every entry is a multiple of 32.
     for (i, _): (u32, ()) in u32:0..u32:8 {
-        let cur = grain_len(i as u3);
+        let cur = state_grain(u32:0, u11:0, i as u3).grain_len();
         assert_eq(cur[0+:u5], u5:0);
-        if i > u32:0 { assert_lt(grain_len((i - u32:1) as u3), cur); } else { () }
+        if i > u32:0 {
+            assert_lt(state_grain(u32:0, u11:0, (i - u32:1) as u3).grain_len(), cur);
+        } else {
+            ()
+        }
     }(());
 }
 
@@ -623,22 +611,22 @@ fn grain_len_table_invariants_test() {
 fn update_grain_sel_saturating_up_down_test() {
     // Saturating UP from default 3 -> 4 -> 5 -> 6 -> 7 -> 7.
     let s = GRAIN_SEL_DEFAULT;
-    let s = update_grain_sel(s, GrainCmd::HOLD);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::HOLD);
     assert_eq(s, u3:3);
-    let s = update_grain_sel(s, GrainCmd::UP);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::UP);
     assert_eq(s, u3:4);
-    let s = update_grain_sel(s, GrainCmd::UP);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::UP);
     assert_eq(s, u3:5);
-    let s = update_grain_sel(s, GrainCmd::UP);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::UP);
     assert_eq(s, u3:6);
-    let s = update_grain_sel(s, GrainCmd::UP);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::UP);
     assert_eq(s, u3:7);
-    let s = update_grain_sel(s, GrainCmd::UP);
+    let s = state_grain(u32:0, u11:0, s).next_grain_sel(GrainCmd::UP);
     assert_eq(s, u3:7);
 
     // Saturating DOWN from 7 -> 0 -> 0.
     let s = for (_, cur): (u32, u3) in u32:0..u32:9 {
-        update_grain_sel(cur, GrainCmd::DOWN)
+        state_grain(u32:0, u11:0, cur).next_grain_sel(GrainCmd::DOWN)
     }(s);
     assert_eq(s, u3:0);
 }
@@ -647,7 +635,8 @@ fn update_grain_sel_saturating_up_down_test() {
 fn update_grain_sel_reset_snaps_default_test() {
     // RESET snaps immediately to default 3 from every state 0..7.
     for (i, _): (u32, ()) in u32:0..u32:8 {
-        assert_eq(update_grain_sel(i as u3, GrainCmd::RESET), GRAIN_SEL_DEFAULT);
+        assert_eq(
+            state_grain(u32:0, u11:0, i as u3).next_grain_sel(GrainCmd::RESET), GRAIN_SEL_DEFAULT);
     }(());
 }
 
@@ -656,7 +645,7 @@ fn advance_grain_all_sizes_loop_and_step_test() {
     // Verify loop wrap `[0 .. grain_len - 1]` and contiguous `step_rising` for every size 0..7.
     for (sel_i, _): (u32, ()) in u32:0..u32:8 {
         let sel = sel_i as u3;
-        let len = grain_len(sel);
+        let len = state_grain(u32:0, u11:0, sel).grain_len();
         let len32 = len as u32;
 
         // Loop `len + 5` samples around base=512: wraps cleanly from `len - 1` -> `0`.
@@ -666,7 +655,7 @@ fn advance_grain_all_sizes_loop_and_step_test() {
                 assert_eq(b, u32:512);
                 assert_eq(o, exp_off);
                 assert_eq(sl, sel);
-                advance_grain(b, o, sl, true, false, true, false, GrainCmd::HOLD)
+                state_grain(b, o, sl).advance_grain(true, false, true, false, GrainCmd::HOLD)
             } else {
                 (b, o, sl)
             }
@@ -676,7 +665,8 @@ fn advance_grain_all_sizes_loop_and_step_test() {
         assert_eq(s, sel);
 
         // step_rising advances `grain_base += len` and resets `grain_off = 0`.
-        let (b2, o2, sel2) = advance_grain(base, off, s, false, true, true, false, GrainCmd::HOLD);
+        let (b2, o2, sel2) =
+            state_grain(base, off, s).advance_grain(false, true, true, false, GrainCmd::HOLD);
         assert_eq(b2, u32:512 + len32);
         assert_eq(o2, u11:0);
         assert_eq(sel2, sel);
@@ -684,7 +674,7 @@ fn advance_grain_all_sizes_loop_and_step_test() {
         // Simultaneous step_rising + sample_tick still lands cleanly at `grain_off = 0` of next
         // slice.
         let (b3, o3, sel3) =
-            advance_grain(b2, u11:17, sel2, true, true, true, false, GrainCmd::HOLD);
+            state_grain(b2, u11:17, sel2).advance_grain(true, true, true, false, GrainCmd::HOLD);
         assert_eq(b3, u32:512 + u32:2 * len32);
         assert_eq(o3, u11:0);
         assert_eq(sel3, sel);
@@ -695,7 +685,7 @@ fn advance_grain_all_sizes_loop_and_step_test() {
 fn advance_grain_shrink_wraps_off_test() {
     // Shrinking grain_sel while grain_off >= new_len immediately wraps grain_off to 0.
     let (b, o, s) =
-        advance_grain(u32:1024, u11:200, u3:3, false, false, true, false, GrainCmd::DOWN);
+        state_grain(u32:1024, u11:200, u3:3).advance_grain(false, false, true, false, GrainCmd::DOWN);
     assert_eq(s, u3:2);  // len = 192 <= 200
     assert_eq(b, u32:1024);
     assert_eq(o, u11:0);
@@ -704,18 +694,22 @@ fn advance_grain_shrink_wraps_off_test() {
 #[test]
 fn advance_grain_freerun_step_mode_transition_test() {
     // Free-run <-> step_mode seamless transitions: freeze at t=100, advance 1 sample, unfreeze.
-    let (b, o, s) = advance_grain(u32:99, u11:0, u3:4, true, false, false, false, GrainCmd::HOLD);
+    let (b, o, s) =
+        state_grain(u32:99, u11:0, u3:4).advance_grain(true, false, false, false, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:100, u11:0, u3:4));
-    let (b, o, s) = advance_grain(b, o, s, true, false, true, false, GrainCmd::HOLD);
+    let (b, o, s) =
+        state_grain(b, o, s).advance_grain(true, false, true, false, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:100, u11:1, u3:4));
-    let (b, o, s) = advance_grain(b, o, s, true, false, false, false, GrainCmd::HOLD);
+    let (b, o, s) =
+        state_grain(b, o, s).advance_grain(true, false, false, false, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:102, u11:0, u3:4));
 }
 
 #[test]
 fn advance_grain_trst_preserves_sel_test() {
     // t_rst resets (grain_base, grain_off) to (0, 0) while preserving grain_sel.
-    let (b, o, s) = advance_grain(u32:4096, u11:50, u3:6, true, true, true, true, GrainCmd::HOLD);
+    let (b, o, s) =
+        state_grain(u32:4096, u11:50, u3:6).advance_grain(true, true, true, true, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:0, u11:0, u3:6));
 }
 
@@ -726,27 +720,29 @@ fn megabytebeat_state_grain_ctrl_test() {
     // 3x DOWN (3 -> 0 -> len=64), then 2x step_rising (+64, +64 -> base=128), then RESET + step
     // (+256 -> 384). Ticks 0..2: sample_cnt = 0,1,2 -> grain_sel becomes 0 (len=64), base=0.
     let st = for (_, st): (u32, MegaBytebeatState<5, true>) in u32:0..u32:3 {
-        let (next_st, _) = st.step(tp, false, true, false, GrainCmd::DOWN);
+        let (next_st, _) =
+            st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::DOWN);
         next_st
     }(MegaBytebeatState<5, true>::new());
     // Tick 3 (sample_cnt=3): step_rising -> base=64, latches pcm at t=0.
-    let (st, _) = st.step(tp, true, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, true, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
     assert_eq(st.t, u32:64);
     // Tick 4 (sample_cnt=0): step_rising -> base=128.
-    let (st, _) = st.step(tp, true, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, true, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
     assert_eq(st.t, u32:128);
     // Ticks 5..7: sample_cnt=1,2,3 -> tick 7 latches pcm at t=128 and RESET+step advances base ->
     // 384.
-    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
-    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
-    let (st, _) = st.step(tp, true, true, false, GrainCmd::RESET);
+    let (st, _) = st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, true, true, false, TrackCmd::HOLD, GrainCmd::RESET);
     assert_eq(st.t, u32:384);
     assert_eq(st.pcm, samples<u32:5>(u32:128, u16:0x0a2a));
     // Observe registered pcm for t=128 on tick 8, then advance to tick 11 to latch t=384.
-    let (st, got128) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, got128) =
+        st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
     assert_eq(got128, samples<u32:5>(u32:128, u16:0x0a2a));
-    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
-    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
-    let (st, _) = st.step(tp, false, true, false, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
+    let (st, _) = st.step(tp, false, u8:0, false, true, false, TrackCmd::HOLD, GrainCmd::HOLD);
     assert_eq(st.pcm, samples<u32:5>(u32:384, u16:0x0a2a));
 }

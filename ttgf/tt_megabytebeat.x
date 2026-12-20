@@ -91,8 +91,8 @@ impl MegaBytebeatTT {
             _ => adc_params,
         };
         let (next_state, pcm) = state.step(
-            bytebeat::broadcast_4b(params_eff), step_rising, step_mode, t_rst,
-            megabytebeat::GrainCmd::HOLD);
+            bytebeat::broadcast_4b(params_eff), false, u8:0, step_rising, step_mode, t_rst,
+            megabytebeat::TrackCmd::HOLD, megabytebeat::GrainCmd::HOLD);
 
         let preset_track = if (sel1 as u32) < megabytebeat::N_TRACKS { sel1 } else { u3:0 };
         let adc_nibbles = u4[4]:[
