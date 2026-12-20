@@ -89,21 +89,6 @@ pub struct MegaBytebeatState<N_TRACKS: u32, GRAIN_CTRL: bool = {false}, N_OUT: u
     pcm: u8[N_OUT],
 }
 
-// Centered 1V/Oct semitone quantization across 0..5 V (60 semitones, 83.33 mV/semitone):
-// maps 8-bit ADC code `0..255` -> `0..60` so each semitone sits dead-center in a +-41.7 mV window.
-pub fn needle_semitone(adc_8b: u8) -> u6 { (((adc_8b as u14) * u14:60 + u14:128) >> u14:8) as u6 }
-
-// Branchless `x % 24` for `x: u6` (`0..63`, zero hardware divider).
-fn mod24_u6(x: u6) -> u5 {
-    if x >= u6:48 {
-        (x - u6:48) as u5
-    } else if x >= u6:24 {
-        (x - u6:24) as u5
-    } else {
-        x as u5
-    }
-}
-
 impl MegaBytebeatState {
     pub fn new() -> Self {
         MegaBytebeatState<N_TRACKS, GRAIN_CTRL, N_OUT, TRACK_CTRL, TRACK_W> {
@@ -139,14 +124,31 @@ impl MegaBytebeatState {
         }
     }
 
+    // Centered 1V/Oct semitone quantization across 0..5 V (60 semitones, 83.33 mV/semitone):
+    // maps 8-bit ADC code `0..255` -> `0..60` so each semitone sits dead-center in a +-41.7 mV window.
+    pub fn needle_semitone(adc_8b: u8) -> u6 {
+        (((adc_8b as u14) * u14:60 + u14:128) >> u14:8) as u6
+    }
+
+    // Branchless `x % 24` for `x: u6` (`0..63`, zero hardware divider).
+    fn mod24_u6(x: u6) -> u5 {
+        if x >= u6:48 {
+            (x - u6:48) as u5
+        } else if x >= u6:24 {
+            (x - u6:24) as u5
+        } else {
+            x as u5
+        }
+    }
+
     // Resolve active track (`0..23`) from `self.base_track`:
     //   - `needle_en == false`: digital `base_track` only
     //   - `needle_en == true`:  1V/Oct quantized needle added as transpose offset modulo 24
     pub fn resolve_track(self, needle_en: bool, needle_8b: u8) -> u5 {
         let base = self.base_track as u5;
         if needle_en {
-            let needle_mod = mod24_u6(needle_semitone(needle_8b));
-            mod24_u6((base as u6) + (needle_mod as u6))
+            let needle_mod = Self::mod24_u6(Self::needle_semitone(needle_8b));
+            Self::mod24_u6((base as u6) + (needle_mod as u6))
         } else {
             base
         }
@@ -344,8 +346,7 @@ impl MegaBytebeat24 {
     }
 }
 
-type State24 =
-    MegaBytebeatState<N_TRACKS_24, true, u32:1, true, {std::clog2<u32:32>(N_TRACKS_24)}>;
+type State24 = MegaBytebeatState<N_TRACKS_24, true, u32:1, true>;
 
 fn state_t(t: u32) -> State24 { State24 { t, ..State24::new() } }
 fn state_track(base_track: u5) -> State24 { State24 { base_track, ..State24::new() } }
@@ -460,7 +461,7 @@ fn update_base_track_wrap_and_reset_test() {
 fn needle_1voct_semitone_and_mod24_test() {
     for (n, _): (u32, ()) in u32:0..u32:24 {
         let ideal_code = ((n * u32:255 + u32:30) / u32:60) as u8;
-        assert_eq(needle_semitone(ideal_code), n as u6);
+        assert_eq(State24::needle_semitone(ideal_code), n as u6);
         assert_eq(state_track(u5:0).resolve_track(true, ideal_code), n as u5);
         if ideal_code > u8:0 {
             assert_eq(state_track(u5:0).resolve_track(true, ideal_code - u8:1), n as u5);
