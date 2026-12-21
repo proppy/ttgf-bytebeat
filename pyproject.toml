@@ -17,6 +17,7 @@ dependencies = [
 
 [tool.uv]
 package = false
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.ruff]
 line-length = 100
