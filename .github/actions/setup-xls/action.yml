@@ -33,7 +33,7 @@ runs:
         REPO="${{ inputs.xls-repo }}"
         VER="${{ inputs.xls-version }}"
         REPO="${REPO:-proppy/xls}"
-        VER="${VER:-v0.0.0-11548-g75eff4349}"
+        VER="${VER:-v0.0.0-11568-g4c62bf109}"
         DIR="${RUNNER_TEMP}/xls-${VER}-linux-x64"
         echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
         echo "version=${VER}" >> "$GITHUB_OUTPUT"
