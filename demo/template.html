@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>megabytebeat_macro — Wasm32 Block IR Simulator</title>
+<style>
+  :root {
+    --background: #070a10;
+    --foreground: #f8fafc;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--background);
+    color: var(--foreground);
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="chipCanvas"></canvas>
+
+<script>
+const GRAPH_GZ_B64 = "__GRAPH_GZ_B64__";
+const WASM_GZ_B64 = "__WASM_GZ_B64__";
+
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const WORLD = { x0: -52, x1: 948, y0: -118, y1: 868 };
+WORLD.w = WORLD.x1 - WORLD.x0;
+WORLD.h = WORLD.y1 - WORLD.y0;
+
+const NORTH_SPECS = {
+  clk:         { mode: 'toggle', short: 'clk',   sub: () => pins.clkRunning ? 'RUN' : 'HOLD', hi: () => pins.clkRunning && pins.ena, color: '#38bdf8' },
+  rst_n:       { mode: 'moment', short: 'rst_n', sub: () => pins.rst_n ? '1' : '0',           hi: () => !pins.rst_n,                 color: '#f43f5e' },
+  ena:         { mode: 'toggle', short: 'ena',   sub: () => pins.ena ? 'ON' : 'OFF',          hi: () => !!pins.ena,                  color: '#10b981' },
+  step_in:     { mode: 'moment', short: 'step',  sub: () => 'TRIG',                           hi: () => pins.step_in > 0,            color: '#38bdf8' },
+  step_mode:   { mode: 'toggle', short: 'mode',  sub: () => pins.step_mode ? 'STEP' : 'FREE', hi: () => !!pins.step_mode,            color: '#38bdf8' },
+  t_reset:     { mode: 'moment', short: 't_rst', sub: () => 't=0',                            hi: () => pins.t_reset > 0,            color: '#f43f5e' },
+  grain_up:    { mode: 'moment', short: 'g_up',  sub: () => 'G+',                             hi: () => pins.grain_up > 0,           color: '#38bdf8' },
+  grain_down:  { mode: 'moment', short: 'g_dn',  sub: () => 'G−',                             hi: () => pins.grain_down > 0,         color: '#38bdf8' },
+  vdd_bb_hi_s: { mode: 'tie',    short: 'hi_s',  sub: () => '5V',                             hi: () => true,                        color: '#f59e0b' },
+  vss_lo_s:    { mode: 'tie',    short: 'lo_s',  sub: () => '0V',                             hi: () => false,                       color: '#64748b' },
+  adc_en:      { mode: 'toggle', short: 'adc',   sub: () => pins.adc_en ? 'CV' : 'DEF',       hi: () => !!pins.adc_en,               color: '#10b981' },
+  needle_en:   { mode: 'toggle', short: 'ndl',   sub: () => pins.needle_en ? '1V/O' : 'OFF',  hi: () => !!pins.needle_en,            color: '#f59e0b' },
+  track_up:    { mode: 'moment', short: 'trk+',  sub: () => 'TRK+',                           hi: () => pins.track_up > 0,           color: '#f59e0b' },
+  track_down:  { mode: 'moment', short: 'trk−',  sub: () => 'TRK−',                           hi: () => pins.track_down > 0,         color: '#f59e0b' },
+};
+
+const pins = {
+  clkRunning: true, rst_n: 1, ena: 1, step_in: 0, step_mode: 0, t_reset: 0,
+  grain_up: 0, grain_down: 0, adc_en: 0, needle_en: 0, track_up: 0, track_down: 0,
+  cv: [0x2a, 0x37, 0xa0, 0x81], needle: 0, pcmOut: 0,
+};
+const pending = { resetHold: false, resetPulse: 0, stepPulse: 0, tResetPulse: 0, trackCmds: [], grainCmds: [] };
+
+let graph = null, nodes = [], idToIdx = new Map(), netGroups = [], padWires = [], northPadRects = [], southPadRects = [], wasm = null;
+let valNorm, simTick = 0, frameTick = 0, scopeRing = new Uint8Array(256), scopeHead = 0;
+let hoveredCell = -1, hoveredPad = null, activeSliderPad = null, activeMomentPad = null, staticLayer = null, staticKey = '';
+let audioCtx = null, audioNode = null, audioEnabled = false, sampleAccum = 0, lastPcmByte = 0;
+
+function popcnt32(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+function needleSemitone(code) { return ((code * 60 + 128) >> 8); }
+async function gunzipBase64(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const ds = new DecompressionStream('gzip');
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer());
+}
+
+const OP_RGB = {
+  mul:   [244,  63,  94],
+  arith: [245, 158,  11],
+  ff:    [168,  85, 247],
+  mux:   [  6, 182, 212],
+  cmp:   [ 59, 130, 246],
+  logic: [ 16, 185, 129],
+  io:    [236,  72, 153],
+  lit:   [100, 116, 139],
+};
+
+function opCategory(op) {
+  if (op === 'umul' || op === 'smul' || op === 'udiv' || op === 'umod' || op === 'sdiv' || op === 'smod') return 'mul';
+  if (op === 'add' || op === 'sub' || op === 'neg') return 'arith';
+  if (op === 'register_read' || op === 'register_write') return 'ff';
+  if (op === 'sel' || op === 'priority_sel' || op === 'one_hot_sel' || op === 'one_hot' || op === 'array' || op === 'array_index') return 'mux';
+  if (op === 'shrl' || op === 'shll' || op === 'shra' || op === 'eq' || op === 'ne' || op === 'ult' || op === 'ule' || op === 'ugt' || op === 'uge') return 'cmp';
+  if (op === 'input_port' || op === 'output_port') return 'io';
+  if (op === 'literal' || op === 'assert') return 'lit';
+  return 'logic';
+}
+
+function busWidth(bits, s) {
+  return Math.min(7.5, Math.max(0.55, s * (0.34 + 0.50 * Math.sqrt(Math.min(bits, 48)))));
+}
+const BUS_W_CLASSES = [{ repBits: 1 }, { repBits: 4 }, { repBits: 8 }, { repBits: 32 }];
+function busWidthClass(bits) { return bits <= 1 ? 0 : bits <= 6 ? 1 : bits <= 12 ? 2 : 3; }
+
+function cellFillStyle(cat, v, isLight) {
+  const [r, g, b] = OP_RGB[cat] || OP_RGB.logic;
+  const clamped = Math.max(0, Math.min(1, v));
+  const baseA = isLight ? 0.16 : 0.15;
+  const a = baseA + (1.0 - baseA) * Math.pow(clamped, 0.72);
+  return `rgba(${r},${g},${b},${a.toFixed(3)})`;
+}
+
+// Bounded camera: zoom in [1.0, 40.0] (never zooms out past 1:1 full-chip fill view)
+const WORLD_CX = (WORLD.x0 + WORLD.x1) * 0.5;
+const WORLD_CY = (WORLD.y0 + WORLD.y1) * 0.5;
+const cam = { zoom: 1.0, cx: WORLD_CX, cy: WORLD_CY };
+
+function baseScale(cw, ch) {
+  const pad = Math.max(4, Math.min(cw, ch) * 0.012);
+  return Math.min((cw - pad * 2) / WORLD.w, (ch - pad * 2) / WORLD.h);
+}
+
+function clampCam(cw, ch) {
+  cam.zoom = Math.max(1.0, Math.min(40.0, cam.zoom));
+  const s = baseScale(cw, ch) * cam.zoom;
+  const visW = cw / s;
+  const visH = ch / s;
+  if (visW >= WORLD.w) cam.cx = WORLD_CX;
+  else cam.cx = Math.max(WORLD.x0 + visW * 0.5, Math.min(WORLD.x1 - visW * 0.5, cam.cx));
+  if (visH >= WORLD.h) cam.cy = WORLD_CY;
+  else cam.cy = Math.max(WORLD.y0 + visH * 0.5, Math.min(WORLD.y1 - visH * 0.5, cam.cy));
+}
+
+function worldTransform(cw, ch) {
+  clampCam(cw, ch);
+  const s = baseScale(cw, ch) * cam.zoom;
+  const ox = cw * 0.5 - cam.cx * s;
+  const oy = ch * 0.5 + cam.cy * s;
+  return { s, ox, oy };
+}
+function w2c(wx, wy, tr) { return { x: tr.ox + wx * tr.s, y: tr.oy - wy * tr.s }; }
+function c2w(cx, cy, tr) { return { wx: (cx - tr.ox) / tr.s, wy: (tr.oy - cy) / tr.s }; }
+
+function zoomAt(factor, sx, sy, cw, ch) {
+  const tr0 = worldTransform(cw, ch);
+  const { wx, wy } = c2w(sx, sy, tr0);
+  cam.zoom = Math.max(1.0, Math.min(40.0, cam.zoom * factor));
+  const s1 = baseScale(cw, ch) * cam.zoom;
+  cam.cx = wx - (sx - cw * 0.5) / s1;
+  cam.cy = wy + (sy - ch * 0.5) / s1;
+  clampCam(cw, ch);
+}
+
+function buildPadAndNetGeometry() {
+  northPadRects = graph.north_pins.map((p) => ({
+    side: 'N', name: p.name, x: p.x - 27, y: graph.die.h + 14, w: 54, h: 88, cx: p.x, edgeY: graph.die.h, spec: NORTH_SPECS[p.name],
+  }));
+  southPadRects = graph.south_pins.map((p) => ({
+    side: 'S', name: p.name, label: p.label, kind: p.kind, cv: p.cv, x: p.x - 58, y: -112, w: 116, h: 98, cx: p.x, edgeY: 0,
+  }));
+
+  const groupMap = new Map();
+  for (const rawE of graph.edges) {
+    const [src, dst, bits, pts] = rawE;
+    const cat = nodes[src].cat;
+    const wCls = busWidthClass(bits);
+    const key = `${wCls}|${cat}`;
+    let grp = groupMap.get(key);
+    if (!grp) { grp = { wCls, cat, edges: [] }; groupMap.set(key, grp); }
+    grp.edges.push({ src, dst, bits, pts });
+  }
+  netGroups = [...groupMap.values()];
+
+  const nameToIdx = new Map();
+  nodes.forEach((n, i) => nameToIdx.set(n.name, i));
+  const northMap = {
+    rst_n: ['reset'], step_in: ['_step_r'], step_mode: ['_step_mode_r'], t_reset: ['_t_rst_r'],
+    grain_up: ['_grain_cmd_r'], grain_down: ['_grain_cmd_r'], adc_en: ['_adc_en_r'],
+    needle_en: ['_needle_en_r'], track_up: ['_track_cmd_r'], track_down: ['_track_cmd_r'],
+  };
+  padWires = [];
+  for (const pad of northPadRects) {
+    for (const tname of (northMap[pad.name] || [])) {
+      const idx = nameToIdx.get(tname);
+      if (idx !== undefined) {
+        const tn = nodes[idx];
+        padWires.push({ padName: pad.name, side: 'N', bits: 1, nodeIdx: idx, x0: pad.cx, y0: pad.y, x1: tn.x + tn.w * 0.5, y1: tn.y + tn.h });
+      }
+    }
+  }
+  const southTargetMap = graph.south_targets || {};
+  for (const pad of southPadRects) {
+    const macro = graph.macros.find((m) => m.pin === pad.name);
+    const topMacroY = macro ? (macro.y + macro.h) : 184;
+    const macroCx = macro ? (macro.x + macro.w * 0.5) : pad.cx;
+    for (const tname of (southTargetMap[pad.name] || [])) {
+      const idx = nameToIdx.get(tname);
+      if (idx !== undefined) {
+        const tn = nodes[idx];
+        padWires.push({ padName: pad.name, side: 'S', kind: pad.kind, cv: pad.cv, bits: 8, nodeIdx: idx, x0: macroCx, y0: topMacroY, x1: tn.x + tn.w * 0.5, y1: tn.y });
+        break;
+      }
+    }
+  }
+}
+
+function strokePoly(ctx, pts, tr) {
+  ctx.moveTo(tr.ox + pts[0] * tr.s, tr.oy - pts[1] * tr.s);
+  for (let k = 2; k < pts.length; k += 2) {
+    ctx.lineTo(tr.ox + pts[k] * tr.s, tr.oy - pts[k + 1] * tr.s);
+  }
+}
+
+function rebuildStaticLayer(cw, ch, dpr, isLight) {
+  if (!staticLayer) staticLayer = document.createElement('canvas');
+  staticLayer.width = Math.round(cw * dpr);
+  staticLayer.height = Math.round(ch * dpr);
+  const ctx = staticLayer.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const tr = worldTransform(cw, ch);
+  const s = tr.s;
+
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--background').trim() || (isLight ? '#f8fafc' : '#070a10');
+  ctx.fillRect(0, 0, cw, ch);
+
+  const prTL = w2c(WORLD.x0 + 4, WORLD.y1 - 4, tr);
+  const prBR = w2c(WORLD.x1 - 4, WORLD.y0 + 4, tr);
+  ctx.fillStyle = isLight ? '#dde5ef' : '#0b1019';
+  ctx.fillRect(prTL.x, prTL.y, prBR.x - prTL.x, prBR.y - prTL.y);
+  ctx.strokeStyle = isLight ? 'rgba(71,85,105,0.42)' : 'rgba(100,116,139,0.28)';
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(prTL.x, prTL.y, prBR.x - prTL.x, prBR.y - prTL.y);
+
+  const dieTL = w2c(0, graph.die.h, tr);
+  const dieBR = w2c(graph.die.w, 0, tr);
+  ctx.fillStyle = isLight ? '#f3f6fb' : '#0d131f';
+  ctx.fillRect(dieTL.x, dieTL.y, dieBR.x - dieTL.x, dieBR.y - dieTL.y);
+
+  ctx.strokeStyle = isLight ? 'rgba(100,116,139,0.09)' : 'rgba(148,163,184,0.05)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let gx = 60; gx < graph.die.w; gx += 60) { const px = w2c(gx, 0, tr).x; ctx.moveTo(px, dieTL.y); ctx.lineTo(px, dieBR.y); }
+  for (let gy = 60; gy < graph.die.h; gy += 60) { const py = w2c(0, gy, tr).y; ctx.moveTo(dieTL.x, py); ctx.lineTo(dieBR.x, py); }
+  ctx.stroke();
+
+  const [cx0, cy0, cx1, cy1] = graph.die.core;
+  const cTL = w2c(cx0, cy1, tr);
+  const cBR = w2c(cx1, cy0, tr);
+  ctx.strokeStyle = isLight ? 'rgba(71,85,105,0.38)' : 'rgba(148,163,184,0.22)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cTL.x, cTL.y, cBR.x - cTL.x, cBR.y - cTL.y);
+
+  ctx.strokeStyle = isLight ? '#64748b' : '#475569';
+  ctx.lineWidth = 1.6;
+  ctx.strokeRect(dieTL.x, dieTL.y, dieBR.x - dieTL.x, dieBR.y - dieTL.y);
+
+  for (let g = 0; g < netGroups.length; g++) {
+    const grp = netGroups[g];
+    const [r, gr, b] = OP_RGB[grp.cat];
+    ctx.strokeStyle = `rgba(${r},${gr},${b},${isLight ? 0.14 : 0.11})`;
+    ctx.lineWidth = busWidth(BUS_W_CLASSES[grp.wCls].repBits, s);
+    ctx.beginPath();
+    for (let i = 0; i < grp.edges.length; i++) strokePoly(ctx, grp.edges[i].pts, tr);
+    ctx.stroke();
+  }
+
+  const drawSidePowerPad = (wx, wy, label, col) => {
+    const tl = w2c(wx, wy + 52, tr);
+    const pw = 36 * s, ph = 52 * s;
+    ctx.fillStyle = isLight ? '#e2e8f0' : '#131b2b';
+    ctx.fillRect(tl.x, tl.y, pw, ph);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(tl.x, tl.y, pw, ph);
+    ctx.save();
+    ctx.translate(tl.x + pw * 0.5, tl.y + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = col;
+    ctx.font = `600 ${Math.max(8, Math.min(12, s * 11))}px ui-monospace, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  };
+  drawSidePowerPad(-44, 520, 'VDD_BB', '#f59e0b');
+  drawSidePowerPad(-44, 220, 'VSS', '#64748b');
+  drawSidePowerPad(904, 520, 'VDD_BB', '#f59e0b');
+  drawSidePowerPad(904, 220, 'VSS', '#64748b');
+}
+
+function drawNodeNameLOD(ctx, n, x, y, rw, rh, isLight) {
+  if (rw < 22 || rh < 11) return;
+  const cx = x + rw * 0.5;
+  const cy = y + rh * 0.5;
+  const showSub = rw >= 38 && rh >= 22;
+  const fs = Math.max(7.5, Math.min(12, Math.min(rh * (showSub ? 0.34 : 0.54), rw * 0.22)));
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `700 ${fs.toFixed(1)}px ui-monospace, monospace`;
+  ctx.fillStyle = isLight ? 'rgba(15,23,42,0.94)' : 'rgba(248,250,252,0.95)';
+  ctx.fillText(n.name, cx, showSub ? (cy - fs * 0.52) : cy, rw - 3);
+  if (showSub) {
+    const subFs = Math.max(6.5, Math.min(10, fs * 0.84));
+    ctx.font = `500 ${subFs.toFixed(1)}px ui-monospace, monospace`;
+    ctx.fillStyle = isLight ? 'rgba(51,65,85,0.85)' : 'rgba(203,213,225,0.80)';
+    ctx.fillText(`${n.op} · ${n.bits}b`, cx, cy + subFs * 0.72, rw - 3);
+  }
+  ctx.restore();
+}
+
+function drawSchematicGlyph(ctx, n, x, y, rw, rh, fill, stroke, lw, isLight) {
+  const cx = x + rw * 0.5, cy = y + rh * 0.5;
+  const cat = n.cat;
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lw;
+
+  if (n.label) {
+    ctx.fillRect(x, y, rw, rh);
+    ctx.lineWidth = Math.max(1.3, lw);
+    ctx.strokeRect(x, y, rw, rh);
+    drawNodeNameLOD(ctx, n, x, y, rw, rh, isLight);
+    return;
+  }
+
+  if (cat === 'ff') {
+    ctx.fillRect(x, y, rw, rh);
+    ctx.strokeRect(x, y, rw, rh);
+    const clkH = Math.max(2.0, Math.min(10, rh * 0.36));
+    const clkW = Math.max(2.0, Math.min(rw * 0.20, clkH * 0.85));
+    ctx.beginPath();
+    ctx.moveTo(x, cy - clkH * 0.5); ctx.lineTo(x + clkW, cy); ctx.lineTo(x, cy + clkH * 0.5);
+    ctx.stroke();
+    drawNodeNameLOD(ctx, n, x + clkW * 0.5, y, rw - clkW * 0.5, rh, isLight);
+    return;
+  }
+  if (cat === 'mul') {
+    const r = Math.max(1.8, Math.min(rw, rh) * 0.48);
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    drawNodeNameLOD(ctx, n, x, y, rw, rh, isLight);
+    return;
+  }
+  if (cat === 'arith') {
+    ctx.beginPath();
+    ctx.moveTo(cx, y); ctx.lineTo(x + rw, cy); ctx.lineTo(cx, y + rh); ctx.lineTo(x, cy);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    drawNodeNameLOD(ctx, n, x, y, rw, rh, isLight);
+    return;
+  }
+  if (cat === 'mux') {
+    const inset = rw * 0.20;
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x + rw, y); ctx.lineTo(x + rw - inset, y + rh); ctx.lineTo(x + inset, y + rh);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    drawNodeNameLOD(ctx, n, x + inset * 0.5, y, rw - inset, rh, isLight);
+    return;
+  }
+  if (cat === 'cmp') {
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x + rw, y); ctx.lineTo(cx, y + rh);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    drawNodeNameLOD(ctx, n, x, y, rw, rh * 0.78, isLight);
+    return;
+  }
+  if (cat === 'io') {
+    const tip = Math.min(rh * 0.32, rw * 0.30);
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x + rw, y); ctx.lineTo(x + rw, y + rh - tip); ctx.lineTo(cx, y + rh); ctx.lineTo(x, y + rh - tip);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    drawNodeNameLOD(ctx, n, x, y, rw, rh - tip * 0.4, isLight);
+    return;
+  }
+  const arcY = y + rh * 0.46;
+  ctx.beginPath();
+  ctx.moveTo(x, y); ctx.lineTo(x + rw, y); ctx.lineTo(x + rw, arcY);
+  ctx.quadraticCurveTo(x + rw, y + rh, cx, y + rh);
+  ctx.quadraticCurveTo(x, y + rh, x, arcY);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  drawNodeNameLOD(ctx, n, x, y, rw, rh, isLight);
+}
+
+function readRegs() { return { base_track: wasm.u8[wasm.inBufs[graph.abi.base_track_in]] & 0x1f }; }
+
+function drawAll() {
+  const canvas = document.getElementById('chipCanvas');
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const cw = rect.width, ch = rect.height;
+  const isLight = document.documentElement.classList.contains('light');
+  clampCam(cw, ch);
+  const key = `${cw}|${ch}|${dpr}|${isLight}|${cam.zoom.toFixed(3)}|${cam.cx.toFixed(1)}|${cam.cy.toFixed(1)}`;
+  if (key !== staticKey) { rebuildStaticLayer(cw, ch, dpr, isLight); staticKey = key; }
+
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.drawImage(staticLayer, 0, 0, cw, ch);
+
+  const tr = worldTransform(cw, ch);
+  const s = tr.s;
+  const regs = readRegs();
+  const activeTrack = pins.needle_en ? (regs.base_track + (needleSemitone(pins.needle) % 24)) % 24 : regs.base_track;
+
+  if (pins.ena) {
+    const tiers = [
+      { min: 0.04, max: 0.25, a: isLight ? 0.26 : 0.24 },
+      { min: 0.25, max: 0.55, a: isLight ? 0.52 : 0.50 },
+      { min: 0.55, max: 0.85, a: isLight ? 0.76 : 0.76 },
+      { min: 0.85, max: 2.00, a: isLight ? 0.95 : 0.95 },
+    ];
+    for (let g = 0; g < netGroups.length; g++) {
+      const grp = netGroups[g];
+      const [r, gr, b] = OP_RGB[grp.cat];
+      ctx.lineWidth = busWidth(BUS_W_CLASSES[grp.wCls].repBits, s);
+      for (let t = 0; t < tiers.length; t++) {
+        const trSpec = tiers[t];
+        let any = false;
+        ctx.beginPath();
+        for (let i = 0; i < grp.edges.length; i++) {
+          const e = grp.edges[i];
+          const vv = valNorm[e.src];
+          if (vv < trSpec.min || vv >= trSpec.max) continue;
+          any = true;
+          strokePoly(ctx, e.pts, tr);
+        }
+        if (any) {
+          ctx.strokeStyle = `rgba(${r},${gr},${b},${trSpec.a})`;
+          ctx.stroke();
+        }
+      }
+    }
+
+    if (graph.junctions && graph.junctions.length) {
+      const jr = Math.max(0.9, Math.min(2.2, s * 1.4));
+      for (let i = 0; i < graph.junctions.length; i++) {
+        const [jx, jy, srcIdx] = graph.junctions[i];
+        const vv = valNorm[srcIdx];
+        if (vv < 0.08) continue;
+        const [r, gr, b] = OP_RGB[nodes[srcIdx].cat];
+        ctx.fillStyle = `rgba(${r},${gr},${b},${(0.35 + 0.65 * vv).toFixed(2)})`;
+        const p = w2c(jx, jy, tr);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, jr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  if (graph.ff_links) {
+    ctx.save();
+    ctx.setLineDash([Math.max(2, s * 3.5), Math.max(2, s * 3.0)]);
+    for (const [rwIdx, rrIdx] of graph.ff_links) {
+      const rw = nodes[rwIdx], rr = nodes[rrIdx];
+      const p0 = w2c(rw.x + rw.w * 0.5, rw.y + rw.h * 0.5, tr);
+      const p1 = w2c(rr.x + rr.w * 0.5, rr.y + rr.h * 0.5, tr);
+      const vv = pins.ena ? Math.max(valNorm[rwIdx], valNorm[rrIdx]) : 0;
+      ctx.strokeStyle = `rgba(168,85,247,${(0.18 + 0.62 * vv).toFixed(2)})`;
+      ctx.lineWidth = busWidth(rr.bits, s);
+      ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  for (const pw of padWires) {
+    const p0 = w2c(pw.x0, pw.y0, tr);
+    const p1 = w2c(pw.x1, pw.y1, tr);
+    const my = pw.side === 'N' ? w2c(0, graph.die.h - 14, tr).y : w2c(0, 198, tr).y;
+    const isHov = hoveredPad && hoveredPad.name === pw.padName;
+    let rgb = [148, 163, 184], valFrac = 0;
+    if (pw.side === 'N') {
+      const sp = NORTH_SPECS[pw.padName];
+      valFrac = (sp && sp.hi()) ? 1.0 : 0.0;
+      if (sp) { const hex = sp.color; rgb = [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)]; }
+    } else if (pins.ena) {
+      if (pw.kind === 'dac') { rgb = [244,63,94]; valFrac = pins.pcmOut / 255; }
+      else if (pw.kind === 'needle') { rgb = [245,158,11]; valFrac = pins.needle_en ? (pins.needle / 255) : 0; }
+      else if (pw.kind === 'cv') { rgb = [16,185,129]; valFrac = pins.adc_en ? (pins.cv[pw.cv] / 255) : 0; }
+    } else {
+      rgb = pw.kind === 'dac' ? [244,63,94] : (pw.kind === 'needle' ? [245,158,11] : [16,185,129]);
+    }
+    const alpha = isHov ? 0.98 : (0.14 + 0.84 * Math.pow(valFrac, 0.72));
+    ctx.strokeStyle = isHov ? '#fbbf24' : `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha.toFixed(3)})`;
+    ctx.lineWidth = isHov ? Math.max(2.6, busWidth(pw.bits, s) * 1.25) : busWidth(pw.bits, s);
+    ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p0.x, my); ctx.lineTo(p1.x, my); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+  }
+
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const tl = w2c(n.x, n.y + n.h, tr);
+    const rw = Math.max(2.0, n.w * s);
+    const rh = Math.max(2.0, n.h * s);
+    const vv = pins.ena ? valNorm[i] : 0;
+    const fill = cellFillStyle(n.cat, vv, isLight);
+    const [cr, cg, cb] = OP_RGB[n.cat] || OP_RGB.logic;
+    const stroke = (n.cat === 'ff' || n.label)
+      ? `rgba(${cr},${cg},${cb},${(0.62 + 0.38 * vv).toFixed(2)})`
+      : `rgba(${cr},${cg},${cb},${(0.28 + 0.56 * vv).toFixed(2)})`;
+    drawSchematicGlyph(ctx, n, tl.x, tl.y, rw, rh, fill, stroke, (n.cat === 'ff' || n.label) ? 1.3 : 0.75, isLight);
+  }
+
+  if (hoveredCell >= 0) {
+    const fn = nodes[hoveredCell];
+    for (const grp of netGroups) {
+      for (const e of grp.edges) {
+        if (e.dst === hoveredCell) {
+          ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.0; ctx.beginPath(); strokePoly(ctx, e.pts, tr); ctx.stroke();
+        } else if (e.src === hoveredCell) {
+          ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2.0; ctx.beginPath(); strokePoly(ctx, e.pts, tr); ctx.stroke();
+        }
+      }
+    }
+    const tl = w2c(fn.x, fn.y + fn.h, tr);
+    ctx.strokeStyle = isLight ? '#0f172a' : '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(tl.x - 1, tl.y - 1, fn.w * s + 2, fn.h * s + 2);
+  }
+
+  for (const m of graph.macros) {
+    const tl = w2c(m.x, m.y + m.h, tr);
+    const mw = m.w * s, mh = m.h * s;
+    const active = pins.ena && (m.kind === 'dac' || (m.kind === 'needle' ? pins.needle_en : pins.adc_en));
+    const accent = m.kind === 'dac' ? '#fb7185' : (m.kind === 'needle' ? '#fbbf24' : '#34d399');
+
+    ctx.fillStyle = isLight ? (active ? '#e6f4fe' : '#e2e8f0') : (active ? '#121e32' : '#0f1622');
+    ctx.fillRect(tl.x, tl.y, mw, mh);
+    ctx.strokeStyle = active ? accent : (isLight ? '#94a3b8' : '#334155');
+    ctx.lineWidth = active ? 1.5 : 1;
+    ctx.strokeRect(tl.x, tl.y, mw, mh);
+
+    const code = m.kind === 'dac' ? (pins.ena ? pins.pcmOut : 0) : (m.kind === 'needle' ? (active ? pins.needle : 0) : (active ? pins.cv[m.cv] : 0));
+    const padX = mw * 0.14, topY = tl.y + mh * 0.22, usableH = mh * 0.56;
+    for (let b = 0; b < 8; b++) {
+      const bitOn = (code >> (7 - b)) & 1;
+      ctx.fillStyle = (bitOn && active) ? accent : (isLight ? 'rgba(100,116,139,0.22)' : 'rgba(148,163,184,0.14)');
+      ctx.fillRect(tl.x + padX, topY + (b / 8) * usableH, mw - padX * 2, Math.max(2, (usableH / 8) * 0.56));
+    }
+    ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+    ctx.font = `600 ${Math.max(7, Math.min(12, mw * 0.115))}px ui-monospace, monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText(m.label, tl.x + mw * 0.5, tl.y + Math.max(10, mh * 0.15), mw - 4);
+    ctx.fillStyle = active ? accent : '#64748b';
+    ctx.fillText(active ? `0x${code.toString(16).padStart(2, '0')}` : 'CLAMP', tl.x + mw * 0.5, tl.y + mh - Math.max(4, mh * 0.08), mw - 4);
+    ctx.textAlign = 'left';
+
+    const pStubTop = w2c(m.x + m.w * 0.5, m.y, tr);
+    const pad = southPadRects.find((sp) => sp.name === m.pin);
+    if (pad) {
+      const pStubBot = w2c(pad.cx, pad.y + pad.h, tr);
+      const midY = w2c(0, 12, tr).y;
+      ctx.strokeStyle = active ? accent : (isLight ? '#94a3b8' : '#334155');
+      ctx.lineWidth = Math.max(1.5, s * 2);
+      ctx.beginPath(); ctx.moveTo(pStubTop.x, pStubTop.y); ctx.lineTo(pStubTop.x, midY); ctx.lineTo(pStubBot.x, midY); ctx.lineTo(pStubBot.x, pStubBot.y); ctx.stroke();
+    }
+  }
+
+  for (const pad of northPadRects) {
+    const tl = w2c(pad.x, pad.y + pad.h, tr);
+    const pw = pad.w * s, ph = pad.h * s;
+    const sp = pad.spec, hi = sp.hi(), isHov = hoveredPad && hoveredPad.name === pad.name;
+    const stubTop = w2c(pad.cx, pad.y, tr), stubBot = w2c(pad.cx, pad.edgeY, tr);
+    ctx.strokeStyle = hi ? sp.color : (isLight ? '#94a3b8' : '#334155');
+    ctx.lineWidth = Math.max(1.5, s * 2.2);
+    ctx.beginPath(); ctx.moveTo(stubTop.x, stubTop.y); ctx.lineTo(stubBot.x, stubBot.y); ctx.stroke();
+
+    ctx.fillStyle = hi ? (isLight ? `${sp.color}28` : `${sp.color}32`) : (isLight ? '#eef2f7' : '#111827');
+    ctx.fillRect(tl.x, tl.y, pw, ph);
+    ctx.strokeStyle = isHov ? '#fbbf24' : (hi ? sp.color : (isLight ? '#94a3b8' : '#334155'));
+    ctx.lineWidth = isHov ? 2.2 : (hi ? 1.6 : 1);
+    ctx.strokeRect(tl.x, tl.y, pw, ph);
+
+    const inset = Math.max(2, pw * 0.11);
+    ctx.strokeStyle = hi ? sp.color : (isLight ? 'rgba(100,116,139,0.35)' : 'rgba(148,163,184,0.22)');
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(tl.x + inset, tl.y + inset, pw - inset * 2, ph * 0.36);
+
+    const pipR = Math.max(2.2, Math.min(5, pw * 0.11));
+    ctx.fillStyle = hi ? sp.color : (isLight ? '#94a3b8' : '#334155');
+    ctx.beginPath(); ctx.arc(tl.x + pw * 0.5, tl.y + inset + ph * 0.18, pipR, 0, Math.PI * 2); ctx.fill();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+    ctx.font = `700 ${Math.max(7, Math.min(12, pw * 0.23))}px ui-monospace, monospace`;
+    ctx.fillText(sp.short, tl.x + pw * 0.5, tl.y + ph * 0.67, pw - 3);
+    ctx.fillStyle = hi ? sp.color : (isLight ? '#64748b' : '#94a3b8');
+    ctx.font = `600 ${Math.max(7, Math.min(11, pw * 0.21))}px ui-monospace, monospace`;
+    ctx.fillText(sp.sub(), tl.x + pw * 0.5, tl.y + ph * 0.88, pw - 3);
+    ctx.textAlign = 'left';
+  }
+
+  for (const pad of southPadRects) {
+    const tl = w2c(pad.x, pad.y + pad.h, tr);
+    const pw = pad.w * s, ph = pad.h * s;
+    const isHov = hoveredPad && hoveredPad.name === pad.name;
+    const isDrag = activeSliderPad && activeSliderPad.name === pad.name;
+    const active = pins.ena && (pad.kind === 'dac' || (pad.kind === 'needle' ? pins.needle_en : pins.adc_en));
+    const accent = pad.kind === 'dac' ? '#fb7185' : (pad.kind === 'needle' ? '#fbbf24' : '#34d399');
+
+    ctx.fillStyle = isLight ? '#eef2f7' : '#111827';
+    ctx.fillRect(tl.x, tl.y, pw, ph);
+    ctx.strokeStyle = (isHov || isDrag) ? '#fbbf24' : (active ? accent : (isLight ? '#94a3b8' : '#334155'));
+    ctx.lineWidth = (isHov || isDrag) ? 2.2 : (active ? 1.5 : 1);
+    ctx.strokeRect(tl.x, tl.y, pw, ph);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = active ? accent : (isLight ? '#475569' : '#94a3b8');
+    ctx.font = `700 ${Math.max(8, Math.min(12, pw * 0.12))}px ui-monospace, monospace`;
+    ctx.fillText(`${pad.name} ${pad.label}`, tl.x + pw * 0.5, tl.y + Math.max(10, ph * 0.17), pw - 6);
+
+    if (pad.kind === 'dac') {
+      const sx = tl.x + pw * 0.08, sy = tl.y + ph * 0.24, sw = pw * 0.84, sh = ph * 0.46;
+      ctx.fillStyle = isLight ? '#ffffff' : '#070b12';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeStyle = isLight ? 'rgba(100,116,139,0.25)' : 'rgba(148,163,184,0.18)';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.strokeStyle = pins.ena ? '#fb7185' : '#64748b';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < 256; i += 2) {
+        const v = scopeRing[(scopeHead + i) & 255];
+        const px = sx + (i / 254) * sw, py = sy + sh - 2 - (v / 255) * (sh - 4);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      const volt = ((pins.ena ? pins.pcmOut : 0) / 255 * 4.98).toFixed(2);
+      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+      ctx.font = `600 ${Math.max(7, Math.min(11, pw * 0.11))}px ui-monospace, monospace`;
+      ctx.fillText(`${volt}V · ${audioEnabled ? 'AUDIO ON' : 'AUDIO'}`, tl.x + pw * 0.5, tl.y + ph * 0.89, pw - 6);
+    } else {
+      const val = pad.kind === 'needle' ? pins.needle : pins.cv[pad.cv];
+      const frac = val / 255;
+      const tx = tl.x + pw * 0.12, ty = tl.y + ph * 0.43, tw = pw * 0.76, th = Math.max(5, ph * 0.18);
+      ctx.fillStyle = isLight ? '#cbd5e1' : '#1e293b'; ctx.fillRect(tx, ty, tw, th);
+      ctx.fillStyle = active ? accent : (isLight ? '#94a3b8' : '#475569'); ctx.fillRect(tx, ty, tw * frac, th);
+      const kx = tx + tw * frac;
+      ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+      ctx.fillRect(kx - Math.max(2.5, pw * 0.04), ty - 3, Math.max(5, pw * 0.08), th + 6);
+      const dispVal = active ? val : 0;
+      const vStr = `${(dispVal / 255 * 5).toFixed(2)}V`;
+      let subStr;
+      if (pad.kind === 'needle') {
+        const semi = needleSemitone(dispVal);
+        subStr = active ? `${vStr} ${NOTE_NAMES[semi % 12]}${Math.floor(semi / 12)} #${activeTrack}` : `#${activeTrack}`;
+      } else {
+        subStr = active ? `${vStr} · 0x${dispVal.toString(16).padStart(2, '0')}` : '0.00V';
+      }
+      ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+      ctx.font = `600 ${Math.max(7, Math.min(11, pw * 0.105))}px ui-monospace, monospace`;
+      ctx.fillText(subStr, tl.x + pw * 0.5, tl.y + ph * 0.87, pw - 6);
+    }
+    ctx.textAlign = 'left';
+  }
+}
+
+function stepCoreTick(observe) {
+  if (!wasm) return 0;
+  const { u8, dv, inBufs, outBufs, inPtrs, outPtrs, tempBuf, fn, obsCtx } = wasm;
+  const abi = graph.abi;
+  const isReset = (pending.resetHold || pending.resetPulse > 0) ? 1 : 0;
+  if (pending.resetPulse > 0) pending.resetPulse--;
+  pins.rst_n = isReset ? 0 : 1;
+  if (!pins.ena && !isReset) { pins.pcmOut = 0; return 0; }
+
+  const tCmd = pending.trackCmds.length ? pending.trackCmds.shift() : 0;
+  const gCmd = pending.grainCmds.length ? pending.grainCmds.shift() : 0;
+  const stepPulse = pending.stepPulse > 0 ? 1 : 0; if (pending.stepPulse > 0) pending.stepPulse--;
+  const tRstPulse = pending.tResetPulse > 0 ? 1 : 0; if (pending.tResetPulse > 0) pending.tResetPulse--;
+  pins.step_in = stepPulse; pins.t_reset = tRstPulse;
+  pins.track_up = (tCmd === 1 || tCmd === 3) ? 1 : 0; pins.track_down = (tCmd === 2 || tCmd === 3) ? 1 : 0;
+  pins.grain_up = (gCmd === 1 || gCmd === 3) ? 1 : 0; pins.grain_down = (gCmd === 2 || gCmd === 3) ? 1 : 0;
+
+  const ii = abi.in_idx;
+  u8[inBufs[ii.reset]] = isReset;
+  u8[inBufs[ii._step_r]] = stepPulse;
+  u8[inBufs[ii._step_mode_r]] = pins.step_mode ? 1 : 0;
+  u8[inBufs[ii._t_rst_r]] = tRstPulse;
+  u8[inBufs[ii._adc_en_r]] = pins.adc_en ? 1 : 0;
+  u8[inBufs[ii._needle_en_r]] = pins.needle_en ? 1 : 0;
+  const lo32 = ((pins.cv[0]) | (pins.cv[1] << 8) | (pins.cv[2] << 16) | (pins.cv[3] << 24)) >>> 0;
+  dv.setUint32(inBufs[ii._params_8b_r], lo32, true);
+  dv.setUint32(inBufs[ii._params_8b_r] + 4, pins.needle & 0xff, true);
+  u8[inBufs[ii._track_cmd_r]] = tCmd & 0x3;
+  u8[inBufs[ii._grain_cmd_r]] = gCmd & 0x3;
+
+  simTick++;
+  fn(inPtrs, outPtrs, tempBuf, 0, observe ? obsCtx : 0, 0, 0n);
+  const pcm = u8[outBufs[abi.out_idx._pcm_s]];
+  for (let r = 0; r < abi.num_regs; r++) {
+    u8.copyWithin(inBufs[abi.reg_in_start + r], outBufs[abi.reg_out_start + r], outBufs[abi.reg_out_start + r] + 8);
+  }
+  pins.pcmOut = pins.ena ? pcm : 0;
+  return pins.pcmOut;
+}
+
+function stepAudioSample(observe) {
+  let pcm = 0;
+  const obsK = frameTick & 3;
+  for (let k = 0; k < 4; k++) pcm = stepCoreTick(observe && k === obsK);
+  scopeRing[scopeHead] = pcm; scopeHead = (scopeHead + 1) & 255; lastPcmByte = pcm;
+  return pcm;
+}
+
+function toggleAudio() {
+  if (!audioEnabled) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (!audioNode) {
+      audioNode = audioCtx.createScriptProcessor(1024, 0, 1);
+      const rateRatio = 8000 / audioCtx.sampleRate;
+      audioNode.onaudioprocess = (ev) => {
+        const out = ev.outputBuffer.getChannelData(0);
+        if (!audioEnabled || !pins.clkRunning || !pins.ena) { out.fill(0); return; }
+        for (let i = 0; i < out.length; i++) {
+          sampleAccum += rateRatio;
+          while (sampleAccum >= 1) { sampleAccum -= 1; stepAudioSample(false); }
+          out[i] = ((lastPcmByte - 128) / 128) * 0.28;
+        }
+      };
+      audioNode.connect(audioCtx.destination);
+    }
+    audioEnabled = true;
+  } else {
+    audioEnabled = false;
+  }
+}
+
+function hitTestPad(wx, wy) {
+  for (const p of northPadRects) if (wx >= p.x && wx <= p.x + p.w && wy >= p.y && wy <= p.y + p.h) return p;
+  for (const p of southPadRects) if (wx >= p.x && wx <= p.x + p.w && wy >= p.y && wy <= p.y + p.h) return p;
+  return null;
+}
+function hitTestCell(wx, wy) {
+  for (let i = 0; i < nodes.length; i++) { const n = nodes[i]; if (wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h) return i; }
+  return -1;
+}
+function applySliderAt(pad, wx) {
+  const x0 = pad.x + pad.w * 0.12, x1 = pad.x + pad.w * 0.88;
+  const val = Math.round(Math.max(0, Math.min(1, (wx - x0) / (x1 - x0))) * 255);
+  if (pad.kind === 'needle') { pins.needle = val; if (!pins.needle_en) pins.needle_en = 1; }
+  else if (pad.kind === 'cv') { pins.cv[pad.cv] = val; if (!pins.adc_en) pins.adc_en = 1; }
+}
+function triggerNorthPad(pad, shiftKey) {
+  const n = pad.name;
+  if (n === 'clk') pins.clkRunning = !pins.clkRunning;
+  else if (n === 'ena') { pins.ena = pins.ena ? 0 : 1; if (!pins.ena) { pending.resetPulse = 1; stepCoreTick(true); } }
+  else if (n === 'step_mode') pins.step_mode = pins.step_mode ? 0 : 1;
+  else if (n === 'adc_en') pins.adc_en = pins.adc_en ? 0 : 1;
+  else if (n === 'needle_en') pins.needle_en = pins.needle_en ? 0 : 1;
+  else if (n === 'rst_n') { pending.resetHold = true; activeMomentPad = pad; if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 'step_in') { pending.stepPulse = 2; if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 't_reset') { pending.tResetPulse = 2; if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 'track_up') { pending.trackCmds.push(shiftKey ? 3 : 1); if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 'track_down') { pending.trackCmds.push(shiftKey ? 3 : 2); if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 'grain_up') { pending.grainCmds.push(shiftKey ? 3 : 1); if (!pins.clkRunning) stepCoreTick(true); }
+  else if (n === 'grain_down') { pending.grainCmds.push(shiftKey ? 3 : 2); if (!pins.clkRunning) stepCoreTick(true); }
+}
+
+function wireInteractions() {
+  const canvas = document.getElementById('chipCanvas');
+  const pointers = new Map();
+  let isPanning = false;
+  let panPointerId = null;
+  let panLastX = 0, panLastY = 0;
+  let lastPinchDist = 0;
+  let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    const factor = Math.exp(-e.deltaY * 0.0018);
+    zoomAt(factor, sx, sy, rect.width, rect.height);
+    drawAll();
+  }, { passive: false });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    pointers.set(e.pointerId, { x: sx, y: sy });
+
+    if (pointers.size === 2) {
+      activeSliderPad = null;
+      isPanning = false;
+      panPointerId = null;
+      const [p1, p2] = [...pointers.values()];
+      lastPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const tr = worldTransform(rect.width, rect.height);
+    const { wx, wy } = c2w(sx, sy, tr);
+    const pad = hitTestPad(wx, wy);
+    if (pad) {
+      canvas.setPointerCapture(e.pointerId);
+      if (pad.side === 'N') { if (pad.spec.mode !== 'tie') triggerNorthPad(pad, e.shiftKey); }
+      else if (pad.kind === 'dac') toggleAudio();
+      else { activeSliderPad = pad; applySliderAt(pad, wx); }
+      drawAll();
+      return;
+    }
+
+    const now = performance.now();
+    if (now - lastTapTime < 300 && Math.hypot(sx - lastTapX, sy - lastTapY) < 28) {
+      lastTapTime = 0;
+      if (cam.zoom > 1.05) {
+        cam.zoom = 1.0; cam.cx = WORLD_CX; cam.cy = WORLD_CY;
+      } else {
+        zoomAt(8.0, sx, sy, rect.width, rect.height);
+      }
+      drawAll();
+      return;
+    }
+    lastTapTime = now; lastTapX = sx; lastTapY = sy;
+
+    if (cam.zoom > 1.001) {
+      isPanning = true;
+      panPointerId = e.pointerId;
+      panLastX = sx; panLastY = sy;
+      canvas.setPointerCapture(e.pointerId);
+      canvas.style.cursor = 'grabbing';
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+
+    if (pointers.has(e.pointerId)) {
+      pointers.set(e.pointerId, { x: sx, y: sy });
+
+      if (pointers.size === 2) {
+        const [p1, p2] = [...pointers.values()];
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const midX = (p1.x + p2.x) * 0.5, midY = (p1.y + p2.y) * 0.5;
+        if (lastPinchDist > 4 && dist > 4) {
+          zoomAt(dist / lastPinchDist, midX, midY, rect.width, rect.height);
+        }
+        lastPinchDist = dist;
+        drawAll();
+        return;
+      }
+
+      if (isPanning && e.pointerId === panPointerId) {
+        const s = baseScale(rect.width, rect.height) * cam.zoom;
+        cam.cx -= (sx - panLastX) / s;
+        cam.cy += (sy - panLastY) / s;
+        clampCam(rect.width, rect.height);
+        panLastX = sx; panLastY = sy;
+        drawAll();
+        return;
+      }
+    }
+
+    const { wx, wy } = c2w(sx, sy, worldTransform(rect.width, rect.height));
+    if (activeSliderPad) { applySliderAt(activeSliderPad, wx); drawAll(); return; }
+    const pad = hitTestPad(wx, wy);
+    const cell = pad ? -1 : hitTestCell(wx, wy);
+    canvas.style.cursor = pad
+      ? (pad.side === 'S' && pad.kind !== 'dac' ? 'ew-resize' : (pad.side === 'N' && pad.spec.mode === 'tie' ? 'default' : 'pointer'))
+      : (cam.zoom > 1.001 ? 'grab' : 'default');
+    hoveredPad = pad; hoveredCell = cell;
+  });
+
+  const releasePointer = (e) => {
+    if (e && pointers.has(e.pointerId)) pointers.delete(e.pointerId);
+    if (pointers.size < 2) lastPinchDist = 0;
+    if (!e || e.pointerId === panPointerId) { isPanning = false; panPointerId = null; }
+    if (activeMomentPad && activeMomentPad.name === 'rst_n') { pending.resetHold = false; pins.rst_n = 1; }
+    activeMomentPad = null; activeSliderPad = null;
+  };
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
+  canvas.addEventListener('pointerleave', () => { if (!activeSliderPad && !isPanning) { hoveredPad = null; hoveredCell = -1; } });
+
+  window.addEventListener('keydown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    if (e.code === 'Space') { e.preventDefault(); pins.clkRunning = !pins.clkRunning; }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); pending.trackCmds.push(1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); pending.trackCmds.push(2); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); pending.grainCmds.push(1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); pending.grainCmds.push(2); }
+    else if (e.key === 's' || e.key === 'S') pending.stepPulse = 2;
+    else if (e.key === 'm' || e.key === 'M') pins.step_mode = pins.step_mode ? 0 : 1;
+    else if (e.key === 'r' || e.key === 'R') pending.tResetPulse = 2;
+    else if (e.key === 'a' || e.key === 'A') toggleAudio();
+    else if (e.key === '+' || e.key === '=') { zoomAt(1.35, rect.width * 0.5, rect.height * 0.5, rect.width, rect.height); drawAll(); }
+    else if (e.key === '-' || e.key === '_') { zoomAt(1 / 1.35, rect.width * 0.5, rect.height * 0.5, rect.width, rect.height); drawAll(); }
+    else if (e.key === '0') { cam.zoom = 1.0; cam.cx = WORLD_CX; cam.cy = WORLD_CY; drawAll(); }
+  });
+  window.addEventListener('resize', () => { staticKey = ''; drawAll(); });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { staticKey = ''; drawAll(); }).observe(document.body);
+}
+
+function rafLoop() {
+  if (pins.clkRunning && pins.ena) {
+    frameTick++;
+    const samplesPerFrame = audioEnabled ? 1 : 128;
+    for (let i = 0; i < samplesPerFrame; i++) stepAudioSample(i === samplesPerFrame - 1);
+  }
+  drawAll();
+  requestAnimationFrame(rafLoop);
+}
+
+async function boot() {
+  const [graphBytes, wasmBytes] = await Promise.all([gunzipBase64(GRAPH_GZ_B64), gunzipBase64(WASM_GZ_B64)]);
+  graph = JSON.parse(new TextDecoder().decode(graphBytes));
+  nodes = graph.nodes.map((arr) => ({
+    id: arr[0], name: arr[1], op: arr[2], cat: opCategory(arr[2]), bits: arr[3], group: arr[4], track: arr[5],
+    x: arr[6], y: arr[7], w: arr[8], h: arr[9], r: arr[10], obs: arr[11], ins: arr[12], label: arr[13] || '',
+  }));
+  nodes.forEach((n, i) => idToIdx.set(n.id, i));
+  valNorm = new Float32Array(nodes.length);
+
+  let memDv = null;
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {
+    env: {
+      on_node_result(nodeIdBig, dataPtr) {
+        const idx = idToIdx.get(Number(nodeIdBig));
+        if (idx === undefined || !memDv) return;
+        const bits = nodes[idx].bits;
+        let lo = 0, hi = 0;
+        if (bits <= 8) lo = memDv.getUint8(dataPtr);
+        else if (bits <= 16) lo = memDv.getUint16(dataPtr, true);
+        else if (bits <= 32) lo = memDv.getUint32(dataPtr, true);
+        else { lo = memDv.getUint32(dataPtr, true); hi = memDv.getUint32(dataPtr + 4, true); }
+        if (bits < 32) { lo = (lo & ((1 << bits) - 1)) >>> 0; hi = 0; }
+        else if (bits < 64) { hi = (hi & ((1 << (bits - 32)) - 1)) >>> 0; }
+        valNorm[idx] = (bits <= 8) ? (lo / ((1 << bits) - 1)) : ((popcnt32(lo) + popcnt32(hi)) / Math.min(bits, 64));
+      },
+    },
+  });
+
+  const { memory, megabytebeat24, get_observer_ctx } = instance.exports;
+  const abi = graph.abi;
+  let off = memory.grow(4) * 65536;
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  memDv = dv;
+  const alloc = (sz) => { off = (off + 15) & ~15; const p = off; off += sz; return p; };
+  const inPtrs = alloc(abi.num_inputs * 4);
+  const outPtrs = alloc(abi.num_outputs * 4);
+  const inBufs = [], outBufs = [];
+  for (let i = 0; i < abi.num_inputs; i++) { const p = alloc(16); inBufs.push(p); dv.setUint32(inPtrs + i * 4, p, true); }
+  for (let i = 0; i < abi.num_outputs; i++) { const p = alloc(16); outBufs.push(p); dv.setUint32(outPtrs + i * 4, p, true); }
+  const tempBuf = alloc(abi.temp_size);
+  for (const idx of abi.always_high_in) u8[inBufs[idx]] = 1;
+  wasm = { fn: megabytebeat24, obsCtx: get_observer_ctx(), u8, dv, inBufs, outBufs, inPtrs, outPtrs, tempBuf };
+
+  pending.resetPulse = 1;
+  stepCoreTick(false);
+  for (let i = 0; i < 2060; i++) stepAudioSample(i >= 2050);
+
+  buildPadAndNetGeometry();
+  wireInteractions();
+  requestAnimationFrame(rafLoop);
+}
+
+boot();
+</script>
+</body>
+</html>

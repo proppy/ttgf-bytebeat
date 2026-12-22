@@ -391,8 +391,20 @@ jobs:
     needs: gds
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
     permissions:
+      contents: read
       pages: write      # to deploy to Pages
       id-token: write   # to verify the deployment originates from an appropriate source
     steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Build MegaBytebeat24 Wasm32 demo
+        uses: ./.github/actions/build-demo
+        with:
+          output-path: gh-pages/demo/index.html
+
       - uses: TinyTapeout/tt-gds-action/viewer@ttgf26c
