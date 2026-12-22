@@ -8,11 +8,13 @@ on:
       - "adc/**"
       - "dac/**"
       - "bytebeat/**"
+      - "demo/**"
       - "stuff/**"
       - "conftest.py"
       - "info.yaml"
       - "pyproject.toml"
       - ".github/workflows/gds.yaml"
+      - ".github/actions/build-demo/**"
       - ".github/actions/xls-action/**"
       - ".github/actions/setup-xls/**"
       - ".github/actions/setup-klayout/**"
@@ -387,12 +389,43 @@ jobs:
         with:
           paths: "gen/results*.xml"
 
+  demo:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Build MegaBytebeat24 Wasm32 demo
+        uses: ./.github/actions/build-demo
+        with:
+          output-path: gen/demo/index.html
+
+      - name: Upload demo site artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo-site
+          path: gen/demo
+
   viewer:
-    needs: gds
+    needs: [gds, demo]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       pages: write      # to deploy to Pages
       id-token: write   # to verify the deployment originates from an appropriate source
     steps:
+      - name: Download demo site artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: demo-site
+          path: gh-pages/demo
+
       - uses: TinyTapeout/tt-gds-action/viewer@ttgf26c
+
+      - name: Link Wasm32 demo in workflow summary
+        run: |
+          cat << EOF >> "$GITHUB_STEP_SUMMARY"
+
+          # MegaBytebeat24 Wasm32 Block IR Simulator
+          [Open live simulator](https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/demo/)
+          EOF

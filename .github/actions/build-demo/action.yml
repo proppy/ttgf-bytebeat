@@ -1,0 +1,38 @@
+name: Build Wasm Demo
+description: Compile MegaBytebeat24 Block IR to Wasm32 + compact ELK schematic standalone HTML.
+
+inputs:
+  output-path:
+    description: Output HTML path (e.g. gen/demo/index.html or gh-pages/demo/index.html).
+    required: false
+    default: gen/demo/index.html
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup XLS
+      uses: ./.github/actions/setup-xls
+
+    - name: Ensure clang and wasm-ld are installed
+      shell: bash
+      run: |
+        if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld
+        fi
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: npm
+        cache-dependency-path: demo/package-lock.json
+
+    - name: Install ELK layout dependency
+      shell: bash
+      working-directory: demo
+      run: npm ci
+
+    - name: Build and verify MegaBytebeat24 Wasm32 schematic demo
+      shell: bash
+      run: python3 demo/build.py --out "${{ inputs.output-path }}"

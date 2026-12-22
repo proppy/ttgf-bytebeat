@@ -19,3 +19,4 @@ chipathon/bundle/
 .agents/teamwork/
 *~
 env/
+demo/node_modules/
